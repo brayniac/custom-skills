@@ -1,0 +1,9 @@
+{
+  "name": "cs",
+  "description": "A personal library of agent skills: measurement and noise analysis, SystemsLab experiments, Rust conventions, verification, debugging, releases, PRs, reviews, and technical writing.",
+  "author": {
+    "name": "Brian Martin"
+  },
+  "repository": "https://github.com/brayniac/custom-skills",
+  "license": "MIT OR Apache-2.0"
+}

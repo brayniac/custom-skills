@@ -1,0 +1,44 @@
+# The repository's checks. `claude plugin validate` and pi/test_extension.py
+# need Claude Code and pi, which the runners do not have; run them locally when
+# a manifest or the pi extension changes (CLAUDE.md, Checks).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --locked --quiet -- skills
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+        if: always()
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        if: always()
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+        if: always()
+      - run: python3 hooks/test_review_gate.py
+        if: always()
+      - run: python3 hooks/test_confidential_guard.py
+        if: always()

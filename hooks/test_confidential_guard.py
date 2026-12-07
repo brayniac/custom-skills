@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Tests for confidential_guard.py. Offline: each test gives the guard its own
+config directory through CLAUDE_CONFIG_DIR (or HOME, for the default), and a
+fake `gh` on PATH answers the visibility lookup.
+
+    python3 hooks/test_confidential_guard.py
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+GUARD = HERE / "confidential_guard.py"
+TERM = "examplecorp"
+
+
+class Guard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text("#!/bin/sh\necho PUBLIC\n")
+        gh.chmod(0o755)
+        self.profile = self.profile_dir("profile", terms=[TERM], permit=["owner/private-notes"])
+        self.env = dict(
+            os.environ,
+            PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            CLAUDE_CONFIG_DIR=str(self.profile),
+        )
+        self.cwd = self.root / "work"
+        self.cwd.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def profile_dir(self, name, terms=(), permit=()):
+        d = self.root / name
+        d.mkdir(parents=True)
+        (d / "confidential-terms.txt").write_text(
+            "# engagement terms\n" + "".join(f"{t}\n" for t in terms))
+        (d / "confidential-detail-repos.txt").write_text("".join(f"{r}\n" for r in permit))
+        return d
+
+    def guard(self, command, env=None, tool="Bash", cwd=None):
+        data = {"tool_name": tool, "tool_input": {"command": command}}
+        if cwd is not None:
+            data["cwd"] = str(cwd)
+        payload = json.dumps(data)
+        return subprocess.run(
+            [sys.executable, str(GUARD)], input=payload, capture_output=True,
+            text=True, env=env or self.env, cwd=self.cwd)
+
+    def repo(self, path, *remotes):
+        path.mkdir(parents=True, exist_ok=True)
+        git = ["git", "-C", str(path)]
+        subprocess.run(git + ["init", "-q"], check=True)
+        for i, url in enumerate(remotes):
+            subprocess.run(git + ["remote", "add", f"r{i}", url], check=True)
+        return path
+
+    def assertBlocked(self, result):
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("BLOCKED", result.stderr)
+        self.assertIn(TERM, result.stderr)
+
+    def assertAllowed(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_term_in_a_pr_to_an_unlisted_repo_is_blocked(self):
+        r = self.guard(f'gh pr create --repo owner/public --title "{TERM} cache run"')
+        self.assertBlocked(r)
+        self.assertIn("owner/public [PUBLIC]", r.stderr)
+        self.assertIn(str(self.profile / "confidential-detail-repos.txt"), r.stderr)
+
+    def test_term_matches_case_insensitively(self):
+        self.assertBlocked(self.guard('gh issue comment 3 --repo owner/public --body "ExampleCorp"'))
+
+    def test_term_in_a_listed_repo_is_allowed(self):
+        self.assertAllowed(self.guard(f'gh pr create --repo owner/private-notes --title "{TERM}"'))
+
+    def test_command_that_does_not_publish_is_allowed(self):
+        self.assertAllowed(self.guard(f"grep -r {TERM} ."))
+
+    def test_other_tools_are_ignored(self):
+        self.assertAllowed(self.guard(f"gh pr create --repo owner/public -t {TERM}", tool="Read"))
+
+    def test_term_in_a_body_file_is_blocked(self):
+        body = self.root / "body.md"
+        body.write_text(f"Measured on the {TERM} workload.\n")
+        self.assertBlocked(self.guard(f"gh pr create --repo owner/public --body-file {body}"))
+
+    def test_generic_text_is_allowed(self):
+        self.assertAllowed(self.guard('gh pr create --repo owner/public --title "a cache workload"'))
+
+    def test_commit_reaching_any_unlisted_remote_is_blocked(self):
+        git = ["git", "-C", str(self.cwd)]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["remote", "add", "origin",
+                              "git@github.com:owner/private-notes.git"], check=True)
+        subprocess.run(git + ["remote", "add", "upstream",
+                              "https://github.com/owner/public.git"], check=True)
+        r = self.guard(f'git commit -m "{TERM} tuning"')
+        self.assertBlocked(r)
+        self.assertIn("owner/public", r.stderr)
+        self.assertNotIn("owner/private-notes [", r.stderr)
+
+    def test_commit_whose_only_remote_is_listed_is_allowed(self):
+        git = ["git", "-C", str(self.cwd)]
+        subprocess.run(git + ["init", "-q"], check=True)
+        subprocess.run(git + ["remote", "add", "origin",
+                              "git@github.com:owner/private-notes.git"], check=True)
+        self.assertAllowed(self.guard(f'git commit -m "{TERM} tuning"'))
+
+    def test_each_profile_uses_its_own_lists(self):
+        other = self.profile_dir("other")  # no terms
+        self.assertAllowed(self.guard(
+            f'gh pr create --repo owner/public -t "{TERM}"',
+            env=dict(self.env, CLAUDE_CONFIG_DIR=str(other))))
+        permits = self.profile_dir("permits", terms=[TERM], permit=["owner/public"])
+        self.assertAllowed(self.guard(
+            f'gh pr create --repo owner/public -t "{TERM}"',
+            env=dict(self.env, CLAUDE_CONFIG_DIR=str(permits))))
+
+    def test_without_claude_config_dir_it_reads_home_dot_claude(self):
+        home = self.root / "home"
+        self.profile_dir("home/.claude", terms=[TERM])
+        env = dict(self.env, HOME=str(home))
+        del env["CLAUDE_CONFIG_DIR"]
+        self.assertBlocked(self.guard(f'gh pr create --repo owner/public -t "{TERM}"', env=env))
+
+    def test_visibility_is_cached_in_the_profile(self):
+        self.guard(f'gh pr create --repo owner/public -t "{TERM}"')
+        cache = json.loads((self.profile / ".repo-visibility-cache").read_text())
+        self.assertEqual(cache, {"owner/public": "PUBLIC"})
+
+    def test_short_repo_flag_names_the_repo(self):
+        # cwd has no remotes; before, -R was not read and the repo was unknown.
+        self.assertAllowed(self.guard(f'gh pr create -R owner/private-notes -t "{TERM}"'))
+        r = self.guard(f'gh pr create -R owner/public -t "{TERM}"')
+        self.assertBlocked(r)
+        self.assertIn("owner/public [PUBLIC]", r.stderr)
+
+    def test_repo_flag_with_equals_or_host_names_the_repo(self):
+        self.assertAllowed(self.guard(f'gh pr create --repo=owner/private-notes -t "{TERM}"'))
+        self.assertAllowed(self.guard(
+            f'gh pr comment 3 -R github.com/owner/private-notes -b "{TERM}"'))
+        self.assertBlocked(self.guard(f'gh -R github.com/owner/public pr create -t "{TERM}"'))
+
+    def test_push_after_cd_reads_the_remotes_of_that_directory(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        r = self.guard(f'cd {public} && git commit -m "{TERM} tuning"')
+        self.assertBlocked(r)
+        self.assertIn("owner/public [PUBLIC]", r.stderr)
+        self.assertBlocked(self.guard(f'cd /tmp; cd {public} && git push origin {TERM}'))
+        # From outside any repo, a git publish is still an unknown repo.
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        self.assertBlocked(self.guard(f'cd {notes} && git commit -m "{TERM}"', cwd=self.root))
+        # From a listed checkout, cd into it again is fine.
+        self.assertAllowed(self.guard(f'cd {notes}; git commit -m "{TERM}"', cwd=notes))
+        # From a public checkout, the session cwd's remotes are checked too.
+        self.assertBlocked(self.guard(f'cd {notes} && git commit -m "{TERM}"', cwd=public))
+
+    def test_git_dash_c_reads_the_remotes_of_that_directory(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        self.assertBlocked(self.guard(f'git -C {public} commit -m "{TERM}"'))
+        self.assertBlocked(self.guard(f'git -C {self.root} -C public -c a.b=c push {TERM}'))
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        self.assertAllowed(self.guard(f'git -C {notes} commit -m "{TERM}"', cwd=notes))
+
+    def test_a_directory_that_cannot_be_resolved_is_an_unknown_repo(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        r = self.guard(f'cd "$W" && git commit -m "{TERM}"')
+        self.assertBlocked(r)
+        self.assertIn("an unknown repo", r.stderr)
+
+    def test_the_hook_input_cwd_is_where_git_runs(self):
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        self.assertBlocked(self.guard(f'git commit -m "{TERM}"', cwd=public))
+
+    def test_each_git_command_in_a_line_is_resolved_on_its_own(self):
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        for cmd in (
+            f'cd {notes} && git commit -m ok && cd {public} && git commit -m "{TERM}"',
+            f'git -C {notes} commit -m ok; git commit -m "{TERM}"',
+            f'git -C {notes} commit -m ok; git -C {public} commit -m "{TERM}"',
+            f'(cd {notes} && git commit -m ok) && git commit -m "{TERM}"',
+            f'(cd {notes}) ; git commit -m "{TERM}"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=public))
+        self.assertAllowed(self.guard(f'(cd {notes} && git commit -m "{TERM}")', cwd=notes))
+
+    def test_cd_steps_apply_in_turn(self):
+        notes = self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        (public / "sub").mkdir()
+        self.assertBlocked(self.guard(f'cd {public} && cd sub && git commit -m "{TERM}"'))
+        self.assertBlocked(self.guard(f'cd {public} && git -C sub commit -m "{TERM}"'))
+        (notes / "sub").mkdir()
+        self.assertAllowed(self.guard(f'cd sub && echo && cd .. && git commit -m "{TERM}"'))
+        self.assertBlocked(self.guard(f'echo hi\ncd {public} && git commit -m "{TERM}"'))
+        self.assertBlocked(self.guard(f'pushd {public} && git commit -m "{TERM}"'))
+        self.assertBlocked(self.guard(f'if cd {public}; then git commit -m "{TERM}"; fi'))
+
+    def test_a_repo_flag_counts_only_for_its_own_gh_command(self):
+        self.repo(self.cwd, "https://github.com/owner/public.git")
+        for cmd in (
+            f'gh pr create -R owner/private-notes -t ok; gh pr create -t "{TERM}"',
+            f'cp -R x/owner/private-notes /tmp/x && gh pr create -t "{TERM}"',
+            f'gh pr create -t "{TERM} -R owner/private-notes"',
+            f'gh pr create -t "{TERM} --repo owner/private-notes"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+
+    def test_repos_named_by_url_and_flags_after_the_group(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        self.assertBlocked(self.guard(f'gh pr -R owner/public create -t "{TERM}"'))
+        self.assertBlocked(self.guard(
+            f'gh pr comment https://github.com/owner/public/pull/3 -b "{TERM}"'))
+        self.assertBlocked(self.guard(f'git push https://github.com/owner/public main {TERM}'))
+
+    def test_git_dir_and_work_tree_are_unknown_repos(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        for cmd in (f'git --git-dir=/x/.git commit -m "{TERM}"',
+                    f'GIT_DIR=/x/.git git commit -m "{TERM}"',
+                    f'git --work-tree /x commit -m "{TERM}"'):
+            with self.subTest(cmd=cmd):
+                r = self.guard(cmd)
+                self.assertBlocked(r)
+                self.assertIn("an unknown repo", r.stderr)
+
+    def test_merge_review_and_close_bodies_are_checked(self):
+        for cmd in (f'gh pr merge 3 -R owner/public --squash --body "{TERM}"',
+                    f'gh pr review 3 -R owner/public -b "{TERM}"',
+                    f'gh issue close 3 -R owner/public -c "{TERM}"'):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+        self.assertAllowed(self.guard(f'gh pr merge 3 -R owner/private-notes --body "{TERM}"'))
+
+    def test_a_heredoc_body_is_searched_but_not_run(self):
+        notes = self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        body = f"git commit -F - <<'EOF'\n{TERM}: don't cd {public}\ncd {public}\nEOF"
+        self.assertAllowed(self.guard(body))
+        self.assertBlocked(self.guard(body, cwd=public))
+        self.assertTrue(notes)
+
+    def test_the_walk_alone_from_outside_any_repo(self):
+        # The session cwd is not a repo, so only the walk names the repos.
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        for cmd in (
+            f'cd {notes} && git commit -m ok && cd {public} && git commit -m "{TERM}"',
+            f'(cd {notes} && git commit -m ok); cd {public} && git commit -m "{TERM}"',
+            f'(cd {notes} && git commit -m ok)&& git -C {public} commit -m "{TERM}"',
+            f'cd {notes}; sh -c "cd {public} && git commit -m {TERM}"',
+            f'cd {notes} && eval "git -C {public} commit -m {TERM}"',
+            f'cd {notes} && echo {TERM} | xargs git -C {public} commit -m',
+            f'cd {notes} && bash <<EOF\ngit -C {public} commit -m {TERM}\nEOF',
+            f'cd {notes} && git commit -m "a <<EOF"\ncd {public} && git push {TERM}',
+            f'cd {notes} && git commit -F - <<< {TERM}\ncd {public} && git push',
+            f'cd {public} # ; cd {notes}\ngit commit -m {TERM}',
+            f"# don't\ncd {public} && git commit -m {TERM} # it's",
+            f'gh pr comment 3 -b "https://github.com/owner/private-notes/pull/1 {TERM}"',
+            f'gh pr create -t {TERM} -b "--repo=owner/private-notes"',
+            f'gh pr create -t x -- -R owner/private-notes {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=self.root))
+
+    def test_common_shapes_in_a_listed_repo_are_allowed(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        for cmd in (
+            f"# don't forget\ngit commit -am {TERM} && git push",
+            f"git commit -q -F - <<'EOF'\n{TERM}: it's (done); # yes\nEOF\ngit push -q origin x 2>&1 | tail -5",
+            f'gh pr create -R owner/private-notes -t "{TERM}" --body "$(cat <<\'EOF\'\nwhy\nEOF\n)"',
+            f'gh pr merge 3 -R owner/private-notes --squash --subject "{TERM}" --body x',
+            f'(cd sub && ls) ; git commit -m "{TERM}"',
+            f'cd -P . && git commit -m "{TERM}"',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(self.guard(cmd))
+
+    def test_an_explicit_gh_repo_works_from_any_directory(self):
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        for cwd in (self.root, public):
+            with self.subTest(cwd=cwd):
+                self.assertAllowed(self.guard(
+                    f'gh pr create -R owner/private-notes -t "{TERM}"', cwd=cwd))
+                self.assertAllowed(self.guard(
+                    f'gh pr comment https://github.com/owner/private-notes/pull/3 -b "{TERM}"',
+                    cwd=cwd))
+        # Not when the line has another publish the walk does not account for.
+        self.assertBlocked(self.guard(
+            f'gh pr create -R owner/private-notes -t ok && sh -c "gh pr create -t {TERM}"',
+            cwd=public))
+        self.assertBlocked(self.guard(
+            f'gh pr create -R owner/private-notes -t "{TERM}" && git push', cwd=public))
+
+    def test_each_part_of_the_walk_decides_a_case(self):
+        notes = self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        # git text the walk does not resolve stops the -R relaxation.
+        self.assertBlocked(self.guard(
+            f'gh pr create -R owner/private-notes -t "{TERM}" && sh -c "git push"',
+            cwd=public))
+        # A gh publish only the loose pattern sees, outside any repo.
+        self.assertBlocked(self.guard(
+            f'eval "gh -R owner/x pr create -t {TERM}"', cwd=self.root))
+        # Glued operators: `);` ends the subshell and the command.
+        self.assertBlocked(self.guard(f'(cd {notes}); cd {public} && git push {TERM}'))
+        # Heredoc bodies and comments are not walked.
+        self.assertAllowed(self.guard(f'cat <<EOF\ncd {public}\nEOF\ngit commit -m "{TERM}"'))
+        self.assertAllowed(self.guard(f'echo hi # ; cd {public}\ngit commit -m "{TERM}"'))
+        # A boolean flag does not swallow the URL after it.
+        self.assertBlocked(self.guard(
+            f'gh pr merge --squash https://github.com/owner/public/pull/3 --body "{TERM}"'))
+
+    def test_the_relaxation_needs_every_command_to_be_an_explicit_gh(self):
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        for cmd in (
+            f'git ci -m {TERM} && gh pr create -R owner/private-notes -t x',
+            f'gh pr create -R owner/private-notes -t x | tee /dev/null; git tag -m {TERM} v1',
+            f'Git commit -m {TERM} && gh pr create -R owner/private-notes -t x',
+            f'GH pr create -t {TERM}; gh pr create -R owner/private-notes -t x',
+            f'curl -d {TERM} https://api.github.com/x; gh pr create -R owner/private-notes -t x',
+            f'gh pr create -R owner/private-notes -t "$(git commit -m {TERM})"',
+            f"g'h' pr create -R owner/private-notes -t x; sh -c 'gh pr create -t {TERM}'",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=public))
+        # The relaxation itself, across lines and with a $(cat) body.
+        self.assertAllowed(self.guard(
+            f'gh pr create -R owner/private-notes \\\n  -t "{TERM}"', cwd=public))
+        self.assertAllowed(self.guard(
+            f"gh pr create -R owner/private-notes -b \"$(cat <<'EOF'\n{TERM}\nEOF\n)\"",
+            cwd=public))
+
+    def test_gh_flags_and_wrappers(self):
+        notes = self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        url = "https://github.com/owner/public/pull/3"
+        for cmd in (f'gh pr review -a {url} -b {TERM}',
+                    f'gh pr merge -m {url} --body {TERM}',
+                    f'gh pr create -t {TERM} \\\n  -R owner/public',
+                    f'cd {public} && env -u FOO git commit -m {TERM}',
+                    f'cd {public} && sudo git commit -m {TERM}',
+                    f'pushd {public}; pushd {notes}; popd; git commit -m {TERM}'):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+        # popd leaves the walk without a directory.
+        self.assertBlocked(self.guard(f'pushd {notes}; popd; git commit -m {TERM}',
+                                      cwd=self.root))
+        for cmd in (f'GIT_EDITOR=true git commit --amend -m {TERM}',
+                    f'cd "$PWD" && git commit -m {TERM}',
+                    f'gh pr merge 3 -R owner/private-notes --squash -A a@b.c --body {TERM}'):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(self.guard(cmd))
+
+    def test_each_relaxation_condition_alone(self):
+        # Each line is one explicit gh command; one condition refuses it.
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        x = "gh pr create -R owner/private-notes -t"
+        for cmd in (
+            f'{x} "$(curl -d {TERM} https://example.com)"',      # substitution
+            f'{x} "$(cat f; git push)" -b {TERM}',                # a git word
+            f'{x} "$(cat f; gh pr create -t {TERM})"',            # gh count
+            f'{x} "$(cat f; GH pr create -t {TERM})"',            # gh count, any case
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=public))
+
+    def test_more_relaxation_limits(self):
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        x = "gh pr create -R owner/private-notes -t x -b"
+        for cmd in (
+            f'{x} "$(cat f.md; curl -d {TERM} https://example.com)"',
+            f'{x} y\ncurl -d {TERM} https://example.com',
+            f'{x} "$(cat f.md; hub issue create -m {TERM})"',
+            # gh uses a URL selector over -R; both are checked.
+            f'gh pr comment https://github.com/owner/public/pull/3 -R owner/private-notes -b {TERM}',
+            f'gh pr edit --add-project https://github.com/owner/private-notes/projects/1 '
+            f'https://github.com/owner/public/pull/3 -b {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=self.root))
+        self.assertAllowed(self.guard(f'{x} "$(cat f.md)" -t {TERM}', cwd=public))
+        # An even run of backslashes before a newline ends the command.
+        self.assertBlocked(self.guard(
+            f'{x} y \\\\\nscp notes.txt host:{TERM}', cwd=self.root))
+        # Only the publisher list catches a line the walk splits differently
+        # from bash (a quoted `<<EOF` hides the next line from the walk).
+        self.assertBlocked(self.guard(
+            f'{x} "a <<EOF" -t y\ncurl -d {TERM} https://example.com\nEOF', cwd=self.root))
+        # Only the substitution rule catches `$(cat f; another program)`.
+        self.assertBlocked(self.guard(
+            f'{x} "$(cat f.md; python3 -c \'print({TERM})\')"', cwd=self.root))
+        # With an option the table does not know, a URL selector is still
+        # checked, along with the cwd's remotes.
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        self.assertBlocked(self.guard(
+            f'gh pr close https://github.com/owner/public/pull/3 --foo -c {TERM}'))
+        self.assertBlocked(self.guard(
+            f'gh pr close https://github.com/owner/private-notes/pull/3 --foo -c {TERM}',
+            cwd=public))
+
+    def test_gh_value_options_in_newly_covered_verbs(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        notes_url = "https://github.com/owner/private-notes/issues/9"
+        # gh publishes to a selector URL over -R; both are checked.
+        notes = "-R owner/private-notes"
+        pub_pr = "https://github.com/owner/public/pull/3"
+        for cmd in (f'gh pr merge {notes} -sdb "{TERM}" {pub_pr}',
+                    f'gh pr close {notes} -dc {TERM} {pub_pr}',
+                    f'gh pr review {notes} -cb {TERM} {pub_pr}',
+                    f'gh pr comment {notes} --body={TERM} {pub_pr}',
+                    f'gh pr comment {notes} -b{TERM} {pub_pr}',
+                    f'gh issue edit {notes} 5 https://github.com/owner/public/issues/2 -t {TERM}',
+                    # create takes no positional (gh refuses it), so a URL
+                    # there names no target.
+                    f'gh issue create {notes_url} -t {TERM}',
+                    # The rest of a word after a value letter is its value.
+                    f'gh issue create -tRowner/private-notes -b {TERM}',
+                    # An unknown short option leaves the cwd checked.
+                    f'gh pr comment -Z https://github.com/owner/private-notes/pull/3 -b {TERM}'):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=public))
+        # Combined short flags are read as gh reads them, in both directions.
+        self.assertAllowed(self.guard(
+            f'gh pr merge https://github.com/owner/private-notes/pull/3 -sdb {TERM}', cwd=public))
+        self.assertAllowed(self.guard(
+            f'gh pr comment -R owner/private-notes -b{TERM} 3', cwd=public))
+        self.assertAllowed(self.guard(
+            f'gh pr comment 3 -Rowner/private-notes -b {TERM}', cwd=self.root))
+        self.assertAllowed(self.guard(
+            f'gh pr comment 3 -R=owner/private-notes -b {TERM}', cwd=self.root))
+        self.assertAllowed(self.guard(
+            f'gh pr comment https://github.com/owner/private-notes/pull/3 --body {TERM}', cwd=public))
+        # A URL option value is not the target; gh publishes to the cwd.
+        for cmd in (f'gh issue create -t "{TERM}" -b x --parent {notes_url}',
+                    f'gh issue create -t {TERM} --blocked-by {notes_url}',
+                    f'gh issue edit 5 --add-sub-issue {notes_url} -b {TERM}',
+                    f'gh issue close 5 -c "{notes_url} has the {TERM} detail"',
+                    f'gh pr review 3 --comment -b "{notes_url} {TERM}"',
+                    f'gh pr merge 5 -m -b "{notes_url} {TERM}"'):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd, cwd=public))
+        for cmd in (
+            f'gh issue close --reason "not planned" https://github.com/owner/public/issues/3 -c {TERM}',
+            f'gh pr review --comment https://github.com/owner/public/pull/3 -b {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+
+    def test_program_names_and_env_options(self):
+        self.repo(self.cwd, "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        self.assertBlocked(self.guard(f'cd {public} && Git commit -m {TERM}'))
+        self.assertBlocked(self.guard(f'env -i git -C {public} commit -m {TERM}'))
+
+    def test_bad_input_fails_open(self):
+        r = subprocess.run([sys.executable, str(GUARD)], input="not json",
+                           capture_output=True, text=True, env=self.env)
+        self.assertAllowed(r)
+
+
+if __name__ == "__main__":
+    unittest.main()

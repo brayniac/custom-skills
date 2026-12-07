@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Keep engagement detail out of every repo except the ones we name.
+
+Default deny. Engagement terms are permitted only in repos listed in
+confidential-detail-repos.txt; anywhere else is blocked. Visibility is not the
+gate -- a private repo nobody has thought about is still a repo nobody has
+thought about -- but it is reported in the message, because PUBLIC changes how
+urgently you care.
+
+PreToolUse hook on Bash, firing only on commands that publish (gh issue/pr
+create|edit|comment|review|merge|close|reopen, git commit, git push). Scans
+the command text, including heredoc bodies, and any --body-file / -F
+referenced file.
+
+Reads confidential-terms.txt and confidential-detail-repos.txt from the
+profile's config directory ($CLAUDE_CONFIG_DIR, else ~/.claude): one entry per
+line, `#` starts a comment. With no terms file, or an empty one, it allows
+everything.
+
+Fails open on internal errors: a bug here must not wedge normal work. It only
+blocks on a positive term match. A publishing command whose repo it cannot
+work out counts as reaching an unknown repo, which is not on the list.
+"""
+import json, os, re, shlex, subprocess, sys
+
+# Each Claude Code profile keeps its own lists, in the profile's config
+# directory: CLAUDE_CONFIG_DIR, or ~/.claude when it is unset.
+CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
+PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
+VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
+
+def load(path):
+    if not os.path.exists(path):
+        return []
+    out = []
+    for line in open(path):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.append(line)
+    return out
+
+
+# Which repos a command reaches, in two layers.
+#
+# The base is how this hook has always resolved a command: a line with
+# publish text goes to the repo a `gh --repo OWNER/REPO` anywhere in it names,
+# else to every remote of the hook input's cwd. A line with publish text and
+# no such repo is an unknown repo. Publish text includes forms the walk does
+# not parse, such as `sh -c "git push"`, `eval` and heredoc bodies.
+#
+# The walk adds repos. It removes heredoc bodies and `#` comments, splits the
+# rest into simple commands with shlex, and follows them in order: `cd DIR`
+# and `pushd DIR` move the directory, a `( ... )` subshell's moves end at its
+# `)`, and each `gh issue|pr` publish and `git commit|push` is resolved where
+# it runs: gh from its own -R/--repo or its selector URLs, git from the remotes
+# after its -C options, plus a `git push URL`. A publish in a directory the
+# walk cannot resolve (`cd "$W"`, `popd`, `--git-dir`, `GIT_DIR=`), or a
+# wrapper around git or gh after a `cd` (`sudo git`, `env -u X git`), makes
+# the line an unknown repo. Anything else the walk cannot parse adds nothing,
+# so the base still applies.
+#
+# The walk replaces the base in one case: every simple command in the line is
+# a gh publish resolved from its own -R, --repo or selector URL, and the whole
+# line has no `git` word, no other `gh` word, no curl/wget/hub/xh and no
+# command substitution other than `$(cat <<...` or `$(cat PATH)`. Those repos
+# are then the whole answer, so `gh pr create -R OWNER/REPO` works from any
+# directory. gh's options are read per verb from GH_OPTIONS; a selector URL
+# counts only when every option in the command is in that table.
+
+PUBLISHES = re.compile(
+    r"\bgh\s+(issue|pr)\s+(create|edit|comment)\b|\bgit\s+(commit|push)\b")
+GIT_ANYWHERE = re.compile(r"\bgit\b.*\b(?:commit|push)\b", re.S | re.I)
+GIT_WORD = re.compile(r"\bgit\b", re.I)
+# Command substitution other than `$(cat <<...` or `$(cat PATH)`, which only
+# read a body.
+SUBSTITUTION = re.compile(r"`|\$\((?!cat\s+(?:<<|[^;&|()`$\s]+\s*\)))")
+# Other programs that publish; a line naming one keeps the base.
+OTHER_PUBLISHERS = re.compile(r"\b(?:curl|wget|hub|xh)\b", re.I)
+GIT_DIR_VARS = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
+# Publish-like text anywhere, including `sh -c "..."`, `eval`, `xargs` and
+# heredoc bodies: the base checks such a line against the cwd's remotes.
+LOOSE_PUBLISH = re.compile(
+    r"\bgh\b.*\b(?:issue|pr)\b.*\b(?:create|edit|comment|review|merge|close|reopen)\b",
+    re.S)
+GH_WORD = re.compile(r"\bgh\b", re.I)
+SEPARATORS = {";", "&", "&&", "|", "||", "|&", ";;"}
+# Words that can come before a command without changing what it runs.
+PREFIXES = {"command", "builtin", "exec", "time", "nohup", "env", "!", "{", "}",
+            "if", "then", "else", "elif", "while", "until", "do"}
+# gh 2.100.0: for each (group, verb), options that take a value and options
+# that do not, from `gh GROUP VERB --help`. -R/--repo is handled separately.
+GH_OPTIONS = {
+    ('issue', 'create'): (
+        {'--template', '--blocked-by', '--project', '-l', '--assignee', '--milestone', '-T', '-a', '-F', '-b', '--recover', '--type', '-p', '-t', '--attach', '--blocking', '-m', '--body', '--title', '--parent', '--label', '--body-file'},
+        {'--web', '--editor', '-e', '-w'}),
+    ('issue', 'edit'): (
+        {'--add-project', '--remove-assignee', '--add-assignee', '--milestone', '--remove-blocking', '-F', '--remove-sub-issue', '--add-label', '--add-blocked-by', '-b', '--type', '--remove-blocked-by', '-t', '--remove-label', '--attach', '-m', '--add-blocking', '--add-sub-issue', '--body', '--remove-project', '--title', '--parent', '--body-file'},
+        {'--remove-parent', '--remove-type', '--remove-milestone'}),
+    ('issue', 'comment'): (
+        {'-F', '--body', '-b', '--body-file', '--attach'},
+        {'--delete-last', '--create-if-none', '--yes', '--editor', '-e', '-w', '--web', '--edit-last'}),
+    ('issue', 'close'): (
+        {'--reason', '-c', '-r', '--duplicate-of', '--comment'},
+        set()),
+    ('issue', 'reopen'): (
+        {'-c', '--comment'},
+        set()),
+    ('pr', 'create'): (
+        {'--template', '-B', '--project', '-l', '-r', '-H', '--assignee', '--milestone', '-T', '-a', '-F', '--base', '-b', '--recover', '-p', '-t', '--attach', '-m', '--body', '--title', '--reviewer', '--head', '--label', '--body-file'},
+        {'-w', '--editor', '-d', '--fill', '--no-maintainer-edit', '-e', '--fill-verbose', '-f', '--draft', '--dry-run', '--web', '--fill-first'}),
+    ('pr', 'edit'): (
+        {'-B', '--add-project', '--remove-assignee', '--add-assignee', '--milestone', '-F', '--remove-reviewer', '--base', '--add-reviewer', '--add-label', '-b', '-t', '--remove-label', '--attach', '-m', '--body', '--remove-project', '--title', '--body-file'},
+        {'--remove-milestone'}),
+    ('pr', 'comment'): (
+        {'-F', '--body', '-b', '--body-file', '--attach'},
+        {'--delete-last', '--create-if-none', '--yes', '--editor', '-e', '-w', '--web', '--edit-last'}),
+    ('pr', 'review'): (
+        {'-F', '--body', '--body-file', '-b'},
+        {'-a', '--request-changes', '-c', '--approve', '-r', '--comment'}),
+    ('pr', 'merge'): (
+        {'--subject', '--match-head-commit', '--body', '-A', '-F', '--author-email', '-b', '-t', '--body-file'},
+        {'-m', '--auto', '--admin', '-d', '--rebase', '--squash', '--disable-auto', '-r', '--merge', '--delete-branch', '-s'}),
+    ('pr', 'close'): (
+        {'-c', '--comment'},
+        {'--delete-branch', '-d'}),
+    ('pr', 'reopen'): (
+        {'-c', '--comment'},
+        set()),
+}
+
+# git global options whose value can be the next word.
+GIT_VALUE_OPTS = {"-C", "-c", "--namespace", "--super-prefix", "--config-env",
+                  "--attr-source", "--git-dir", "--work-tree"}
+URL_REPO = re.compile(
+    r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
+    re.I)
+HEREDOC = re.compile(
+    r"(?<!<)<<(?!<)-?\s*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([\w.-]+))")
+OPERATORS = re.compile(r"&&|\|\||;;|\|&|<<<|<<-|<<|>>|>&|<&|&>|>\||.", re.S)
+
+
+class Unknown(Exception):
+    """A publish whose directory the walk knows it cannot resolve."""
+
+
+def remotes(d):
+    """Repos named by the remotes of directory d; empty if there are none."""
+    try:
+        out = subprocess.run(["git", "remote", "-v"], cwd=d, capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:
+        return set()
+    repos = set()
+    for line in out.splitlines():
+        m = re.search(r"[:/]([\w.-]+/[\w.-]+?)(?:\.git)?\s", line + " ")
+        if m:
+            repos.add(m.group(1).lower())
+    return repos
+
+
+def base_repos(cmd, cwd):
+    m = re.search(r"--repo\s+([\w.-]+/[\w.-]+)", cmd)
+    if m:
+        return {m.group(1).lower()}
+    return remotes(cwd)
+
+
+def strip_heredocs(cmd):
+    """Drop heredoc bodies. A `<<` with no terminator line is left alone."""
+    lines = cmd.split("\n")
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(line):
+            delim = m.group(1) or m.group(2) or m.group(3)
+            for j in range(i, len(lines)):
+                if lines[j].lstrip("\t") == delim:
+                    i = j + 1
+                    break
+    return "\n".join(out)
+
+
+def strip_comments(cmd):
+    """Drop text from an unquoted `#` that starts a word to the end of its
+    line."""
+    out, quote, i = [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < len(cmd):
+            out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|()"):
+            j = cmd.find("\n", i)
+            i = len(cmd) if j < 0 else j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def words(cmd):
+    """Shell words of cmd, with newlines as `;`. Raises ValueError."""
+    # An odd run of backslashes before a newline continues the line; an even
+    # run is escaped backslashes, and the newline ends the command.
+    text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1 ", strip_comments(strip_heredocs(cmd)))
+    text = text.replace("\n", " ; ")
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    out = []
+    for t in lex:
+        if t and all(c in ";&|()<>" for c in t):
+            out.extend(OPERATORS.findall(t))
+        else:
+            out.append(t)
+    return out
+
+
+def repo_from_url(value):
+    m = URL_REPO.match(value)
+    return m.group(1).lower() if m else None
+
+
+def repo_from_flag(value):
+    """`[HOST/]OWNER/REPO` or a URL, as gh takes them, to `owner/repo`."""
+    url = repo_from_url(value)
+    if url:
+        return url
+    parts = [p for p in value.split("/") if p]
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
+
+
+def chdir(d, arg):
+    if d is None or arg is None or arg == "-" or "$" in arg or "`" in arg:
+        return None
+    d = os.path.normpath(os.path.join(d, os.path.expanduser(arg)))
+    return d if os.path.isdir(d) else None
+
+
+def gh_publish(args, d):
+    """For a gh publish, (repos, explicit); None if it does not publish.
+
+    explicit is true when the repos come from the command's own -R or --repo,
+    or from URLs in the selector position (`gh pr comment URL`) of a command
+    whose every option is in GH_OPTIONS for its verb.
+    """
+    named, positional, recognised, i = [], [], True, 0
+    vals = flags = None
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            positional += args[i + 1:]
+            break
+        value = None
+        if a in ("-R", "--repo"):
+            value = args[i + 1] if i + 1 < len(args) else ""
+            i += 1
+        elif a.startswith("--repo="):
+            value = a[len("--repo="):]
+        elif a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if vals is not None and name in vals:
+                if "=" not in a:
+                    i += 1
+            elif flags is None or name not in flags:
+                recognised = False
+        elif a.startswith("-") and a != "-":
+            # Short options, combined as pflag reads them: `-sdb TEXT` is
+            # `-s -d -b TEXT`, and `-bTEXT` or `-b=TEXT` is `-b TEXT`.
+            for j in range(1, len(a)):
+                o = "-" + a[j]
+                if o == "-R" or (vals is not None and o in vals):
+                    rest = a[j + 1:]
+                    if rest:
+                        v = rest[1:] if rest.startswith("=") else rest
+                    else:
+                        v = args[i + 1] if i + 1 < len(args) else ""
+                        i += 1
+                    if o == "-R":
+                        value = v
+                    break
+                if flags is None or o not in flags:
+                    recognised = False
+                    break
+        else:
+            positional.append(a)
+            if len(positional) == 2:
+                vals, flags = GH_OPTIONS.get(tuple(positional), (None, None))
+                if vals is None:
+                    return None
+        if value is not None:
+            r = repo_from_flag(value)
+            if r is None:
+                return set(), False
+            named.append(r)
+        i += 1
+    if vals is None:
+        return None
+    # Selector URLs (`gh pr comment URL`, several for `gh issue edit`) name
+    # the repo, and gh uses them over -R. `create` takes no selector.
+    selectors = set()
+    if positional[1] != "create":
+        selectors = {r for r in map(repo_from_url, positional[2:]) if r}
+    if named:
+        return set(named) | selectors, True
+    if selectors and recognised:
+        return selectors, True
+    if d is None:
+        raise Unknown(d)
+    return remotes(d) | selectors, False
+
+
+def git_publish(args, d):
+    """For a git commit or push, the repos it reaches; None otherwise."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        a = args[i]
+        if a.startswith(("--git-dir", "--work-tree")):
+            d = None
+        if a == "-C" and i + 1 < len(args):
+            d = chdir(d, args[i + 1])
+        if a in GIT_VALUE_OPTS:
+            i += 1
+        i += 1
+    if i >= len(args) or args[i] not in ("commit", "push"):
+        return None
+    if d is None:
+        raise Unknown(d)
+    repos = remotes(d)
+    if args[i] == "push":
+        repos |= {r for r in (repo_from_url(a) for a in args[i + 1:]) if r}
+    return repos
+
+
+def walk(cmd, cwd):
+    """(repos, gh_explicit, publishes, unknown, others) for one line.
+
+    gh_explicit counts gh publishes resolved from their own flag or URL;
+    publishes counts every gh and git publish found; unknown is set when a
+    publish runs in a directory the walk cannot resolve (`cd "$W"`, `popd`,
+    `git --git-dir`, `GIT_DIR=` before git); others counts simple commands
+    that are not gh publishes resolved from their own flag or URL (a line
+    that cannot be split counts as one).
+    """
+    try:
+        toks = words(cmd)
+    except ValueError:
+        return set(), 0, 0, False, 1
+    repos, gh_explicit, publishes, unknown, others = set(), 0, 0, False, 0
+    stack, d, i = [], cwd, 0
+    while i < len(toks):
+        if toks[i] == "(":
+            stack.append(d)
+            i += 1
+            continue
+        if toks[i] == ")":
+            d = stack.pop() if stack else None
+            i += 1
+            continue
+        j = i
+        while j < len(toks) and toks[j] not in SEPARATORS | {"(", ")"}:
+            j += 1
+        simple, i = toks[i:j], j + (j < len(toks) and toks[j] in SEPARATORS)
+        git_env, after_env = False, False
+        while simple and (simple[0] in PREFIXES or re.match(r"^\w+=", simple[0])
+                          or (after_env and simple[0].startswith("-"))):
+            git_env = git_env or simple[0].split("=")[0] in GIT_DIR_VARS
+            after_env = after_env or simple[0] == "env"
+            simple = simple[1:]
+        if not simple:
+            continue
+        prog, args = os.path.basename(simple[0]).lower(), simple[1:]
+        explicit_before = gh_explicit
+        if prog in ("cd", "pushd"):
+            # `cd -P DIR`, `cd -- DIR`; a lone `-` is the previous directory.
+            args = [a for a in args if a == "-" or not a.startswith("-")]
+            if args and args[0] in ("$PWD", "${PWD}", "."):
+                pass
+            elif args and args[0] == "$(git rev-parse --show-toplevel)":
+                pass
+            else:
+                d = chdir(d, args[0] if args else "~")
+        elif prog == "popd":
+            d = None
+        elif d != cwd and any(os.path.basename(a).lower() in ("gh", "git")
+                              for a in args):
+            # `env -u X git`, `sudo git`, `xargs git` after a cd: the walk does
+            # not parse the wrapper, so it cannot say where git runs.
+            unknown = True
+        elif prog in ("gh", "git"):
+            try:
+                if prog == "gh":
+                    found = gh_publish(args, d)
+                    if found is not None:
+                        repos |= found[0]
+                        gh_explicit += found[1]
+                else:
+                    found = git_publish(args, None if git_env else d)
+                    if found is not None:
+                        repos |= found
+            except Unknown:
+                found, unknown = True, True
+            if found is not None:
+                publishes += 1
+        if gh_explicit == explicit_before:
+            others += 1
+    return repos, gh_explicit, publishes, unknown, others
+
+
+def target_repos(cmd, cwd):
+    """(publishes, repos, unknown) for one Bash command line."""
+    walked, gh_explicit, walk_publishes, walk_unknown, others = walk(cmd, cwd)
+    if gh_explicit and not others \
+            and not GIT_WORD.search(cmd) \
+            and not OTHER_PUBLISHERS.search(cmd) \
+            and gh_explicit == len(GH_WORD.findall(cmd)) \
+            and not SUBSTITUTION.search(cmd):
+        return True, walked, False
+    loose = bool(PUBLISHES.search(cmd) or GIT_ANYWHERE.search(cmd)
+                 or LOOSE_PUBLISH.search(cmd))
+    if not loose and not walk_publishes:
+        return False, set(), False
+    if not loose:
+        return True, walked, walk_unknown or not walked
+    # As before the walk: a publish with no repo named and no remotes in the
+    # cwd is an unknown repo, whatever the walk found.
+    base = base_repos(cmd, cwd)
+    return True, base | walked, walk_unknown or not base
+
+
+def visibility(repo):
+    """PUBLIC / PRIVATE / INTERNAL / UNKNOWN, cached.
+
+    Informational only: it sharpens the warning, it does not decide it.
+    """
+    cache = {}
+    if os.path.exists(VIS_CACHE):
+        try:
+            cache = json.load(open(VIS_CACHE))
+        except Exception:
+            cache = {}
+    if repo in cache:
+        return cache[repo]
+    try:
+        out = subprocess.run(["gh", "repo", "view", repo, "--json", "visibility",
+                              "--jq", ".visibility"],
+                             capture_output=True, text=True, timeout=8)
+        vis = out.stdout.strip().upper() or "PUBLIC"
+    except Exception:
+        return "UNKNOWN"
+    cache[repo] = vis
+    try:
+        json.dump(cache, open(VIS_CACHE, "w"))
+    except Exception:
+        pass
+    return vis
+
+
+def body_files(cmd):
+    return re.findall(r"(?:--body-file|-F)\s+(\S+)", cmd)
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return 0
+    if data.get("tool_name") != "Bash":
+        return 0
+    cmd = (data.get("tool_input") or {}).get("command", "")
+    if not cmd or not (GH_WORD.search(cmd) or GIT_ANYWHERE.search(cmd)):
+        return 0
+
+    terms = load(TERMS)
+    if not terms:
+        return 0
+
+    cwd = os.path.join(os.getcwd(), data.get("cwd") or "")
+    publishes, repos, unknown = target_repos(cmd, cwd)
+    if not publishes:
+        return 0
+    permitted = {r.lower() for r in load(PERMIT)}
+    external = sorted(r for r in repos if r not in permitted)
+    if not external and not unknown:
+        return 0
+
+    haystack = cmd
+    for f in body_files(cmd):
+        try:
+            haystack += "\n" + open(f, errors="replace").read()
+        except Exception:
+            pass
+
+    hits = sorted({t for t in terms if re.search(re.escape(t), haystack, re.I)})
+    if not hits:
+        return 0
+
+    labelled = ", ".join([f"{r} [{visibility(r)}]" for r in external]
+                         + (["an unknown repo"] if unknown else []))
+    print(
+        f"BLOCKED: confidential term(s) {', '.join(hits)} in a command that "
+        f"publishes to {labelled}.\n"
+        f"Engagement detail is permitted only in repos we have named. Describe "
+        f"the workload generically instead (e.g. 'a cache workload', 'a storage "
+        f"characterisation run'). Instance types, block sizes, rates and "
+        f"latencies are fine.\n"
+        f"If engagement detail belongs there, add the repo to {PERMIT}.",
+        file=sys.stderr)
+    return 2
+
+
+sys.exit(main())
