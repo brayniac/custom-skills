@@ -44,13 +44,14 @@ Divide the per-request rates by the measured throughput.
 
 ## Traps
 
-- **A recording without `start-metrics` spans the whole job.** With no
-  window, a query covers every recording of the job. Bracket the measured
-  window with `systemslab/start-metrics` and `stop-metrics` in the spec
-  (`sweep.md` step 2), and record only that window. If a sweep ran without
-  them, its means include startup, prefill and shutdown. Report them as
-  whole-recording means, and do not trust gate 2 if the prefill could have
-  saturated the server.
+- **The job's recording spans the whole job.** A query with no `--start`
+  and `--end` covers setup, prefill and shutdown. Pass the measured window's
+  times, from `MEASURE_START`/`MEASURE_END` lines the client prints
+  (`sweep.md` step 2; `sweep_report.py` reads them). A `start-metrics` window
+  of the host's own rezolus is tagged `systemslab/metrics/windowed` and left
+  out of job-scoped queries, so it does not narrow them. If a sweep ran
+  without the markers, report its means as whole-job means, and do not trust
+  gate 2 if the prefill could have saturated the server.
 - **A filtered or ranked query can return no series.** Through `systemslab
   promql`, `count(expr > 0.9)` and `avg(topk(16, ...))` return no series,
   because the server turns a rejected query into an empty result. `rezolus

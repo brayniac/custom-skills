@@ -38,6 +38,14 @@ The result is the first JSON object with "type": "result" in the client job's
 log, which cachecannon prints with `format = "json"`. Another load generator
 needs this parser changed.
 
+The gate queries cover the measured window when the client job prints
+`MEASURE_START <RFC 3339 time>` and `MEASURE_END <RFC 3339 time>` lines on
+stdout (for example `echo "MEASURE_START $(date -u +%FT%TZ)"` around the
+load); they are passed to `systemslab promql` as `--start` and `--end`. With
+several of either, the window runs from the first start to the last end.
+Without both lines the means cover the whole job, including setup and
+prefill, and the cell carries a note saying so.
+
 Thresholds are defaults from one rig. Calibrate them (`interpret`'s
 `calibrate.md`) before trusting a verdict.
 
@@ -115,13 +123,18 @@ def main():
         except ValueError:
             raise RuntimeError("non-JSON response from %s: %s" % (path, out.strip()[:200]))
 
+    windows = {}  # experiment id -> (start, end) from the client's MEASURE_ lines
+
     def series(eid, jid, expr):
         """Mean of each returned series over the recording, keyed by its labels.
 
         An empty dict means the query matched nothing; callers treat that as
         missing data, never as zero."""
+        window = []
+        if eid in windows:
+            window = ["--start", windows[eid][0], "--end", windows[eid][1]]
         p = subprocess.run(["systemslab", "--systemslab-url", args.url, "promql", "--experiment", eid,
-                            "--job", jid, "--output", "json", expr], capture_output=True, text=True)
+                            "--job", jid, *window, "--output", "json", expr], capture_output=True, text=True)
         if p.returncode != 0:
             err = (p.stderr or p.stdout).strip()
             if "no metric artifacts found" in err:
@@ -162,9 +175,14 @@ def main():
             missing = [j for j in (args.server_job, args.client_job) if j not in jobs]
             if missing:
                 raise RuntimeError("no job named %s (jobs: %s)" % (", ".join(missing), ", ".join(jobs)))
-            results = []
+            results, starts, ends = [], [], []
             for line in run("logs", "--experiment", eid, "--job", args.client_job).splitlines():
                 body = line.split("| ", 1)[-1]
+                fields = body.split()
+                if len(fields) == 2 and fields[0] == "MEASURE_START":
+                    starts.append(fields[1])
+                elif len(fields) == 2 and fields[0] == "MEASURE_END":
+                    ends.append(fields[1])
                 if body.startswith("{"):
                     try:
                         obj = json.loads(body)
@@ -172,6 +190,17 @@ def main():
                         continue
                     if obj.get("type") == "result":
                         results.append(obj)
+            if starts and ends:
+                windows[eid] = (starts[0], ends[-1])
+                if len(starts) > 1 or len(ends) > 1:
+                    notes.append(
+                        "%d MEASURE_START and %d MEASURE_END lines: the window runs "
+                        "from the first start to the last end, gaps included"
+                        % (len(starts), len(ends)))
+            else:
+                notes.append(
+                    "whole-job means: MEASURE_START %s, MEASURE_END %s in the client log"
+                    % ("present" if starts else "missing", "present" if ends else "missing"))
             if not results:
                 row["verdict"] = "failed"
                 return row

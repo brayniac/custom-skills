@@ -16,9 +16,22 @@ practice.
 A systemslab job records; the recording arrives as an artifact; the rezolus MCP
 tools read it. Each link has a name that has to match the previous one.
 
-1. **`systemslab/start-metrics`** with `name`, and `metadata` for anything you
-   will select on later. `name` identifies the recording within the experiment
-   and names its artifact (`metrics-<name>`).
+1. **The job-wide recording.** The runner records the host's rezolus metrics
+   for the whole of every job with no step: an artifact named `metrics.rez`
+   (`metrics.dendro` with rezolus 6, `metrics.parquet` before rezolus 5.19),
+   tagged `systemslab/metrics`. Server-side queries
+   (`systemslab promql --experiment <id> [--job <job-uuid>] --start --end`)
+   read it, and `--start`/`--end` cut it to the measured interval.
+
+   **A named window** needs `systemslab/start-metrics` with `name`, and
+   `metadata` for anything you will select on later, then
+   `systemslab/stop-metrics` with the same `name`. Use it for another
+   interval, another rezolus endpoint, or one recording per cell to read
+   offline. Its artifact is named `metrics-<name>`. A window recorded from the
+   host's own rezolus is tagged `systemslab/metrics/windowed`, so
+   experiment-scoped queries do not count it twice; query it by artifact id.
+   One recorded from another `source` keeps `systemslab/metrics` and is
+   included in experiment-scoped queries.
 
    **`start-metrics`'s `source` is not a label.** The runner parses it as a
    socket address and scrapes that rezolus endpoint instead of the local one, so
@@ -32,15 +45,12 @@ tools read it. Each link has a name that has to match the previous one.
    `--metadata` applies to every recording in the run and so cannot tell two
    endpoints apart; that is `--endpoint url,source=name`.
 
-2. **`systemslab/stop-metrics`** with the same `name`. Bracket only the measured
-   region — setup and teardown inside the window are noise you will have to
-   reason around.
-3. **`download_artifact`** (MCP) to get the `.rez` or parquet file locally, or
-   `systemslab api /api/v1/experiment/<id>` to list `.artifacts[]` and
-   `systemslab api /api/v1/artifact/<id>` to fetch one.
-
-   Experiment-scoped listing excludes context-attached artifacts; see
-   `systemslab`'s `specs.md` for the query that lists those.
+2. **Fetch it**: `systemslab artifact list --experiment <id> -f id -f name
+   -f job -f run -f tags -H -A` (the job-wide recording plus any named
+   windows; the latest run unless `--run N`), then `systemslab artifact
+   download --artifact <id> -o <artifact name>` (or MCP `download_artifact`).
+3. Context-attached artifacts are not in an experiment's listing; list them
+   with `systemslab api "/api/v1/artifact?context=<id>"`.
 4. **`describe_recording`** with no `recording` argument first, to list what the
    file holds. A `.rez` can carry several recordings; the tools require exactly
    one, selected as `recording: {"source": "redis"}`.
@@ -63,7 +73,7 @@ selector that matches nothing returns an empty result, and an empty result reads
 exactly like a legitimate zero. If a query returns zero or nothing, confirm the
 labels exist before believing it.
 
-## A recording cannot be time-sliced after the fact
+## A downloaded recording cannot be time-sliced
 
 `rezolus recording filter` trims **columns**, not time: on a `.rez` it takes
 `--samplers` (which per-sampler tables survive) and `--metrics` (which metric
@@ -71,8 +81,9 @@ columns survive inside them), and refuses to run given neither. The MCP `query`
 tool takes no window arguments either — it runs `query_range` across the
 reader's full `time_range()`.
 
-So the measured window is fixed when the recording is bracketed, and nothing
-downstream narrows it. Two consequences:
+So offline, the measured window is fixed when the recording is bracketed.
+Server-side `systemslab promql --start/--end` can still cut the job-wide
+recording, given timestamps the job printed. Two consequences offline:
 
 - **`Mean` of a `rate(...)` averages in every idle second the recording spans.**
   A recording bracketing a server unit's whole life rather than the measured
@@ -91,8 +102,7 @@ downstream narrows it. Two consequences:
   Each `start-metrics`/`stop-metrics` pair is its own recording and its own
   artifact, so bracket each cell separately. The case that bites is a long-lived
   detached server, which otherwise gets one recording for its entire life.
-  Configurations a study compares are separate experiments (`systemslab`'s
-  `specs.md`, "A study with more than one arm").
+  How a study's arms map onto experiments is `systemslab:systemslab-study`.
 
 ## CPU: read it from the recording, never hand-roll a sampler
 

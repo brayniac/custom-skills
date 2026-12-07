@@ -11,8 +11,8 @@ frame capture slows decode substantially), so take throughput and latency
 figures from an unprofiled run (`bench`), and use the profile to
 decide what to change.
 
-If the GPU is on a SystemsLab host, `systemslab` covers submitting the job and
-pulling artifacts out.
+If the GPU is on a SystemsLab host, `systemslab:systemslab` covers submitting the
+job and pulling artifacts out.
 
 ## CPU
 
@@ -49,8 +49,8 @@ on the stack), from the trace's last run unless `--run` names another. Use a
 new `--output` path for each capture. `rustfilt` demangles Rust symbols; drop
 `| rustfilt` if it is not installed (`cargo install rustfilt`).
 
-On Linux (in a SystemsLab job, `systemslab`), `perf` does the same; these
-commands were not run for this skill:
+On Linux (in a SystemsLab job, `systemslab:systemslab`), `perf` does the
+same; these commands were not run for this skill:
 
 ```sh
 perf record -g --call-graph fp -o /tmp/perf.data -- <binary> <args>

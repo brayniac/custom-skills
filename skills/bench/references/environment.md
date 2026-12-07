@@ -1,8 +1,9 @@
 # The environment, and what a number from it means
 
-Getting work onto a SystemsLab instance is `systemslab`'s subject, and it is
-the authority on specs, placement and barriers. This file covers only what
-bears on whether a *measurement* from a given host means anything.
+Getting work onto a SystemsLab instance is the `systemslab:systemslab`
+skill's subject (the `systemslab` plugin), including specs, placement and
+barriers. This file covers only what bears on whether a *measurement* from a
+given host means anything.
 
 ## Find the fleet, do not remember it
 
@@ -17,8 +18,8 @@ re-register; a fresh `registeredAt` does not mean a fresh machine.
 **`list_hosts` answers for the deployment you are pointed at, and there may be
 more than one.** A finding from another SystemsLab instance — a different
 roster, cloud instances, different hardware entirely — is not a fact about this
-one. Check the roster (`systemslab` step 1) before carrying a number or a
-threshold across.
+one. Check the roster (`systemslab:systemslab` step 1) before carrying a
+number or a threshold across.
 
 ## Host classes are comparability classes
 
@@ -31,8 +32,8 @@ cross them.
   generation differ too.
 - **A host can be kept out of a pool only by lacking the pool's tag.** A run
   that lands on such a host belongs to that host, not to the pool. Replacing a
-  pool tag with capability tags can silently widen the pool (`systemslab`'s
-  `jobs.md`, "Placement").
+  pool tag with capability tags can silently widen the pool (`systemslab:systemslab`'s
+  `references/jobs.md`, "Placement").
 - **A host that also runs other services or VMs is not a measurement host.**
   It shares its CPUs and memory with them. Probes and builds belong
   there; numbers do not.

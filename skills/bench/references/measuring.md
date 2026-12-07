@@ -4,20 +4,21 @@ Two systems, one loop: **SystemsLab** picks the machine and runs the work, and
 **rezolus** is what you read the numbers out of. Most wrong numbers here come
 from the handoffs between them, not from the workload.
 
-**Getting work onto an instance is `systemslab`'s subject.** Spec mechanics that
-apply to every job (the interpolator, `set -ex`, state names, staging files on a
-context) are its `specs.md`; placement and barriers are its `jobs.md`. This file
-starts where those leave off: choosing an environment whose numbers mean
-something, and deciding whether a difference between two of them is real.
+**Getting work onto an instance is the `systemslab:systemslab` skill's
+subject** (the `systemslab` plugin): spec mechanics, placement, barriers and
+staging files on a context. Querying the recorded metrics is
+`systemslab:systemslab-metrics`. This file starts where those leave off:
+choosing an environment whose numbers mean something, and deciding whether a
+difference between two of them is real.
 
 **A number is not a result until you can say what produced it, on what hardware,
 with what else running.**
 
 ## Step 1 — Choose the environment, and say which one
 
-Call `list_hosts` first, on the instance you checked (`systemslab` step 1).
-Never assume the fleet, and never carry a host name in from a previous
-session.
+Call `list_hosts` first, on the instance you checked (`systemslab:systemslab`
+step 1, "Name the instance"). Never assume the fleet, and never carry a host
+name in from a previous session.
 
 The tags are the classes, and **numbers do not cross them**. Two hosts of
 different microarchitectures give two facts about two machines, not a
@@ -72,27 +73,34 @@ both sets of checks.
 
 ## Step 3 — Run it, recording as you go
 
-Attach `systemslab/start-metrics` around the measured region, not around the
-whole job — setup, warmup and teardown in the recording are noise you will have
-to reason around later. Name it after the thing being measured, and put anything
-you will select on in `metadata` — **`start-metrics`'s own `source` field is a
-rezolus endpoint address, not a label**, and a word there fails the step. The
-selector you use later comes from `metadata`;
-`reading-recordings.md` (beside this file) has the exact mapping.
+The runner records the host's rezolus metrics for the whole of every job,
+with no step needed (artifact `metrics.rez`, `metrics.dendro` with rezolus 6,
+or `metrics.parquet` before rezolus 5.19, tagged `systemslab/metrics`). Print
+a UTC timestamp at each phase boundary, and pass the measured interval as
+`--start`/`--end` to `systemslab promql` (or `start`/`end` to the MCP metrics
+tools) so setup, warm-up and teardown stay out of the number.
+
+Add `systemslab/start-metrics` and `stop-metrics` only for a window that needs
+its own recording: another interval, another rezolus endpoint, or a recording
+you will read offline per cell. Name it after the thing being measured, and
+put anything you will select on in `metadata`. The `source` field of
+`start-metrics` is a rezolus endpoint address, not a label, and a word there
+fails the step. `reading-recordings.md` (beside this file) has the exact
+mapping.
 
 For anything with a client and a server, `systemslab/barrier` is what makes the
 measured window the same window on both hosts. Without it you are averaging over
 one side's startup.
 
-**Bracket one recording per measurement cell.** A recording cannot be sliced by
-time afterward — `recording filter` trims columns, and `query` has no window
-arguments — so an arm that loops over several message sizes (a ladder inside
-one arm) inside one recording can never attribute CPU or syscalls to any one
-of them. Configurations a study compares are separate experiments
-(`systemslab`'s `specs.md`, "A study with more than one arm").
-Each `start-metrics`/`stop-metrics` pair is its own recording; a long-lived
-detached server that is never re-bracketed gets one recording for its whole
-life, idle included.
+**Keep cells apart in time or in recordings.** Offline, a recording cannot be
+sliced by time — `recording filter` trims columns, and rezolus's MCP `query`
+has no window arguments — so an arm that loops over several message sizes
+inside one bracketed recording can never attribute CPU or syscalls to any one
+of them there. Either print a timestamp per cell and slice the job-wide
+recording with `systemslab promql --start/--end`, or bracket each cell with
+its own `start-metrics`/`stop-metrics` pair. A long-lived detached server
+that is never re-bracketed gets one recording for its whole life, idle
+included. How arms map onto experiments is `systemslab:systemslab-study`.
 
 **Choose the loop before you run, and name it in the report.** A closed-loop
 arm holds N requests in flight and lets throughput fall out; an open-loop arm
@@ -147,12 +155,13 @@ quiet zero.
 
 - **Interleave, same session, at least four runs per side.** Not A-then-B in
   separate sessions: thermal state and cache warmth drift between them, and on
-  thermally limited hosts thermal drift is the dominant term. On SystemsLab
-  each repeat of an arm is one experiment, on the same pinned hosts. One `sweep`
-  call does not fix the order its experiments run in, so submit them one variant
-  per `submit --context` call (one `-p` per axis), in order, record each
-  experiment's start time, and treat another job that ran between two arms as a
-  confound (`systemslab`'s `specs.md`, "A study with more than one arm").
+  thermally limited hosts thermal drift is the dominant term. On SystemsLab,
+  either submit one experiment per arm per repetition in a shuffled or rotated
+  order (`sl-study submit --order`), on the same pinned hosts, or run the arms
+  as rotated rounds inside one job on a reserved host;
+  `systemslab:systemslab-study` has the decision table. Record each
+  experiment's or round's start time, and treat another job that ran between
+  two arms as a confound.
 - **Interleaving does not rescue a credit-based resource.** Where the platform
   meters with a token bucket — "up to X Gbps" network, burst CPU credits, burst
   IOPS — every run after the first draws on a bucket the earlier runs drained.

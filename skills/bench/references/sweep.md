@@ -15,7 +15,8 @@ rest is covered elsewhere:
 - `validity.md`, beside this file: whether one run measured its subject;
 - `interpret`'s `noise.md`: run length from the noise;
 - `interpret`'s `calibrate.md`: thresholds;
-- `systemslab`'s `specs.md`: spec mechanics.
+- `systemslab:systemslab` (the `systemslab` plugin): spec mechanics;
+  `systemslab:systemslab-study`: arms, ledger and verdict.
 
 Steps 2, 5 and 6 name SystemsLab and rezolus. Step 5 also names
 cachecannon, whose JSON result line `sweep_report.py` parses. On another lab,
@@ -41,9 +42,9 @@ Record all of this beside the sweep file before submitting anything.
   its cells, kept beside the spec, so rerunning a study is one command.
   `systemslab sweep <spec>.toml <study>.json --context "$CTX"` applies the
   file's parameters to a TOML spec, into a context created first so the sources
-  can be uploaded to it (`systemslab`'s `specs.md`, "A study with more than one
-  arm"). `--name` instead creates a context and seals it. One `sweep` call does
-  not fix the order its experiments run in; where order matters (an
+  can be uploaded to it (`systemslab:systemslab`, "Put the study in a described
+  context"). `--name` instead creates a context and seals it. One `sweep`
+  call does not fix the order its experiments run in; where order matters (an
   interleave), submit one cell per call in order, `systemslab submit
   <spec>.toml -p <axis>=<value> --context "$CTX"` with one `-p` per axis
   (`measuring.md` step 5, beside this file).
@@ -54,12 +55,17 @@ Record all of this beside the sweep file before submitting anything.
   `systemd-run` unit survives a cancelled run and still holds its port when
   the next cell starts. A preflight step fails the run if a port is already
   in use.
-- **Bracket the measured window with `systemslab/start-metrics` and
-  `stop-metrics`** (`measuring.md` step 3), after a
-  `systemslab/barrier` so the client's and the server's windows match.
-  Otherwise the recording spans the whole job, and warmup and prefill load
-  enter every per-request rate and gate. A prefill that saturates the server
-  can then pass gate 2 for a window that did not.
+- **Mark the measured window in the client's log**, after a
+  `systemslab/barrier` so the client's and the server's windows match: print
+  `MEASURE_START <time>` and `MEASURE_END <time>` (UTC, RFC 3339) on stdout
+  around the load (`measuring.md` step 3), exactly two fields per line; the
+  `-- measure start` lines `systemslab:systemslab-metrics` suggests are not
+  read. `sweep_report.py` passes them to
+  `promql` as `--start`/`--end`. The job's recording spans the whole job, so
+  without them warmup and prefill load enter every per-request rate and gate,
+  and a prefill that saturates the server can pass gate 2 for a window that
+  did not. A `start-metrics` window does not help here: a window of the
+  host's own rezolus is left out of job-scoped queries.
 - **Every run sets each host knob it depends on, at its start, in both
   directions.** That covers irqbalance on or off, the IRQ affinity of each NIC
   queue, and the CPU set of each process. Print the resulting state at the
