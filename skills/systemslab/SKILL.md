@@ -5,9 +5,9 @@ description: Where the SystemsLab guidance lives, and the rules that apply when 
 
 # SystemsLab
 
-The SystemsLab skills ship with SystemsLab, as the `systemslab` plugin
-in the iopsystems/systemslab repository, which SystemsLab users have
-access to:
+The SystemsLab skills are the `systemslab` plugin in the
+iopsystems/systemslab-skills repository, which SystemsLab users have access
+to:
 
 | Skill | Covers |
 | --- | --- |
@@ -18,7 +18,7 @@ access to:
 Load the one the task needs. If they are not installed:
 
 ```sh
-claude plugin marketplace add iopsystems/systemslab
+claude plugin marketplace add iopsystems/systemslab-skills
 claude plugin install systemslab@systemslab
 ```
 
