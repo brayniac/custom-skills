@@ -11,8 +11,8 @@ frame capture slows decode substantially), so take throughput and latency
 figures from an unprofiled run (`bench`), and use the profile to
 decide what to change.
 
-If the GPU is on a SystemsLab host, `systemslab:systemslab` covers submitting the
-job and pulling artifacts out.
+If the GPU is on a SystemsLab host, `systemslab:systemslab` covers submitting
+the job and pulling artifacts out.
 
 ## CPU
 

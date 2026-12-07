@@ -18,7 +18,7 @@ re-register; a fresh `registeredAt` does not mean a fresh machine.
 **`list_hosts` answers for the deployment you are pointed at, and there may be
 more than one.** A finding from another SystemsLab instance — a different
 roster, cloud instances, different hardware entirely — is not a fact about this
-one. Check the roster (`systemslab:systemslab` step 1) before carrying a
+one. Check the roster (`systemslab:systemslab` steps 1-2) before carrying a
 number or a threshold across.
 
 ## Host classes are comparability classes
@@ -31,9 +31,9 @@ cross them.
   baseline for the other, and a desktop part and a server part of one
   generation differ too.
 - **A host can be kept out of a pool only by lacking the pool's tag.** A run
-  that lands on such a host belongs to that host, not to the pool. Replacing a
-  pool tag with capability tags can silently widen the pool (`systemslab:systemslab`'s
-  `references/jobs.md`, "Placement").
+  that lands on such a host belongs to that host, not to the pool. Replacing
+  a pool tag with capability tags can silently widen the pool
+  (`systemslab:systemslab`'s `references/jobs.md`, "Placement").
 - **A host that also runs other services or VMs is not a measurement host.**
   It shares its CPUs and memory with them. Probes and builds belong
   there; numbers do not.

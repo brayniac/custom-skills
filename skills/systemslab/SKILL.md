@@ -5,8 +5,9 @@ description: Where the SystemsLab guidance lives, and the rules that apply when 
 
 # SystemsLab
 
-The SystemsLab skills ship with SystemsLab, as the `systemslab` plugin in the
-iopsystems/systemslab repository:
+The SystemsLab skills ship with SystemsLab, as the `systemslab` plugin
+in the iopsystems/systemslab repository, which SystemsLab users have
+access to:
 
 | Skill | Covers |
 | --- | --- |
@@ -53,7 +54,7 @@ work rather than SystemsLab.
 
 ## Public repositories
 
-Nothing about an engagement goes into a public repository, an issue or a PR
-(the user's `CLAUDE.md`, "Client confidentiality"). SystemsLab bugs found
-during an engagement are filed with the workload described generically and
-the reproduction rewritten without the client's names.
+Nothing about an engagement goes into a public repository, an issue or a PR.
+SystemsLab bugs found during an engagement are filed with the workload
+described generically and the reproduction rewritten without the client's
+names.
