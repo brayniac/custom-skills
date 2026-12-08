@@ -5,9 +5,8 @@ description: Where the SystemsLab guidance lives, and the rules that apply when 
 
 # SystemsLab
 
-The SystemsLab skills are the `systemslab` plugin in the
-iopsystems/systemslab-skills repository. The repository is private for now,
-so the install command below works only with access to it.
+The SystemsLab skills are the `systemslab` plugin in the public
+iopsystems/systemslab-skills repository:
 
 | Skill | Covers |
 | --- | --- |
