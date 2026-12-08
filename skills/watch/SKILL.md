@@ -10,8 +10,9 @@ yet". A missing terminal state, a field that moved between two log formats, and
 a `grep -v` exiting 1 on empty input all produced silence and no error. That is
 why this skill starts from the assumption that a silent watcher is broken.
 
-For SystemsLab state names and `submit --wait`, see
-`systemslab`'s `specs.md`.
+SystemsLab state names are in the `systemslab:systemslab` skill's
+`references/cli.md` ("States"); `submit --wait`, `experiment monitor` and its
+`sl-wait` script are in its step 6, "Wait within a budget".
 
 ## 0. Pick the mechanism
 

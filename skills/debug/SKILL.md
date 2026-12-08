@@ -72,8 +72,9 @@ investigating the code.
 
 CI that builds pull requests and tags but not pushes to `main` leaves no
 per-commit history of `main` to read. To find where a regression entered,
-build candidate commits yourself: one job per bisect step (`systemslab`), or
-`git bisect run` when the failure reproduces on your machine.
+build candidate commits yourself: one job per bisect step
+(`systemslab:systemslab`), or `git bisect run` when the failure reproduces
+on your machine.
 
 ## 3. Write the prediction into the spec before running
 

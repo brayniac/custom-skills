@@ -64,15 +64,17 @@ Running through SystemsLab, with rezolus recordings, follows
 `${CLAUDE_SKILL_DIR}/references/measuring.md`: which environment, VM fidelity,
 recording as you go, reading the recording rather than the console, and the
 A/B decision rule. `${CLAUDE_SKILL_DIR}/references/environment.md` has what
-makes a host class and what a number from each kind of host means.
-`systemslab` covers getting the job onto an instance.
+makes a host class and what a number from each kind of host means. The
+`systemslab:systemslab` skill (the `systemslab` plugin; `cs:systemslab` says
+how to install it) covers getting the job onto an instance, and
+`systemslab:systemslab-metrics` covers querying what the job recorded.
 
 Any study of more than one arm (two builds, a knob's settings, serial
-against batched) is one parameterised spec and one file of arms, one
-experiment per arm in one context, compared after download:
-`${CLAUDE_SKILL_DIR}/references/sweep.md` §2, and
-`${CLAUDE_SKILL_DIR}/../systemslab/references/specs.md` ("A study with more
-than one arm") for submitting it. Never several arms as steps of one job.
+against batched) is one parameterised spec and one file of arms in one
+context: `${CLAUDE_SKILL_DIR}/references/sweep.md` §2, and
+`systemslab:systemslab-study` for the arms decision table (one experiment per
+arm, or interleaved rounds inside one job on a reserved host), the A-vs-A
+arm and the submission ledger.
 
 Mapping a server across a configuration space (processes, threads, CPU and
 IRQ placement, connections, payload size) in tiers from a wide grid to long

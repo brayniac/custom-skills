@@ -65,7 +65,11 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
 - **A skill must work on a host with only this plugin installed.** Ship the
   script, config values and endpoints in the skill (`references/`), and name
   them through `${CLAUDE_SKILL_DIR}`. Point at another repository only for work
-  that has to happen there.
+  that has to happen there. One exception: the SystemsLab mechanics live in
+  the `systemslab` plugin from the iopsystems/systemslab-skills repository
+  (`systemslab:systemslab`, `-study`, `-metrics`), which the SystemsLab
+  vendor maintains. `cs:systemslab` points at it, and every profile that
+  does SystemsLab work installs both plugins.
 - **Sibling files are named `${CLAUDE_SKILL_DIR}/references/<file>`.** Claude
   Code substitutes the skill's absolute directory when it loads the body. A bare
   `references/<file>` resolves against the session's working directory. Another
