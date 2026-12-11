@@ -407,10 +407,11 @@ class Gate(unittest.TestCase):
         self.assertEqual(record_pr("7", B, RERUN).returncode, 0)  # the head has B's tree
         line = (pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / B).read_text()
         self.assertIn(" pr=7 ", line)
-        p = subprocess.run(["bash", str(RECORD), "owner/repo", B, "merge", "--pr", "8", "x"],
-                           capture_output=True, text=True, env=self.env, cwd=WORK)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("--pr goes first", p.stderr)
+        for tail in (["--pr", "8", "x"], ["x", "--pr", "8"]):
+            p = subprocess.run(["bash", str(RECORD), "owner/repo", B, "merge", *tail],
+                               capture_output=True, text=True, env=self.env, cwd=WORK)
+            self.assertNotEqual(p.returncode, 0, tail)
+            self.assertIn("--pr goes first", p.stderr)
 
     def test_a_record_naming_a_pr_covers_only_that_pr(self):
         self.record("owner/repo", A, "merge", "ok")  # no PR: covers any
@@ -422,6 +423,7 @@ class Gate(unittest.TestCase):
             self.assertEqual(self.blocked(f"gh pr merge {pr} --repo owner/repo --match-head-commit {sha}"),
                              blocked, (pr, sha))
         for sel, blocked in [("'#8'", True), ("008", True), ("some-branch", True),
+                             ("feature/pull/7", True),
                              ("'#7'", False), ("007", False)]:
             self.assertEqual(self.blocked(f"gh pr merge {sel} --repo owner/repo --match-head-commit {B}"),
                              blocked, sel)
@@ -431,6 +433,8 @@ class Gate(unittest.TestCase):
                                       f"--match-head-commit {B}"))
         rc, err = self.gate(f"gh pr merge 8 --repo owner/repo --match-head-commit {B}")
         self.assertIn(f"--pr 8 owner/repo {B} merge", err)
+        rc, err = self.gate(f"gh pr merge some-branch --repo owner/repo --match-head-commit {B}")
+        self.assertIn("by branch name", err)
 
     def test_an_internal_error_lets_the_command_through(self):
         p = subprocess.run([sys.executable, str(GATE)], input="not json",

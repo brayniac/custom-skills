@@ -54,7 +54,9 @@ case $KIND in
     *) echo "error: the verdict is 'merge', '--waive' or '--retract'; a review that found blocking problems is not recorded" >&2; exit 2 ;;
 esac
 [[ -n $* ]] || { echo "error: give a summary (merge) or a reason (--waive, --retract)" >&2; exit 2; }
-[[ $1 != --pr ]] || { echo "error: --pr goes first: record-review.sh --pr <n> <owner/repo> <sha> ..." >&2; exit 2; }
+for w in "$@"; do
+    [[ $w != --pr ]] || { echo "error: --pr goes first: record-review.sh --pr <n> <owner/repo> <sha> ..." >&2; exit 2; }
+done
 
 lower=$(tr "[:upper:]" "[:lower:]" <<<"$REPO")
 dir=${CS_REVIEW_DIR:-$HOME/.claude/cs-reviews}/$lower

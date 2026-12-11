@@ -287,7 +287,7 @@ def check_pr_merge(args, repo):
         i += 1
     if helpw or disable:
         return
-    url = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/\d+", sel or "")
+    url = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)", sel or "")
     if url:
         if repo and norm_repo(repo) != url.group(1).lower():
             raise Refuse(f"the PR URL names {url.group(1)} but --repo names {repo}; gh merges "
@@ -306,11 +306,13 @@ def check_pr_merge(args, repo):
         raise Refuse(f"--match-head-commit {sha} is not a full 40-character SHA written out "
                      "(a variable is not expanded before the gate reads it).")
     # gh reads `7`, `#7` and `007` as PR 7; a branch name names no number here.
-    num = re.match(r"^#?0*([1-9][0-9]*)$", sel) or re.search(r"/pull/0*([1-9][0-9]*)", sel)
+    num = re.match(r"^#?0*([1-9][0-9]*)$", sel) or (url and re.match(r"0*([1-9][0-9]*)", url.group(2)))
     pr = num.group(1) if num else None
     if not covered(repo, sha, pr):
         flag = f"--pr {pr} " if pr else ""
-        raise Refuse(
+        byname = ("" if pr else "This merge names its PR by branch name; a record that names a PR "
+                  "covers only a merge naming that PR by number or URL, so name it that way.\n")
+        raise Refuse(byname +
             f"{repo} {sha[:12]} has no recorded review, and no recorded commit has its tree. "
             f"The gate reads the tree with git in the working directory; if this is not a "
             f"checkout of {repo}, or the commit is not fetched here, it can match only a record "
