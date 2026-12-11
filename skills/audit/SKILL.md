@@ -45,7 +45,8 @@ correctness; concurrency and ordering; error paths, partial
 failure and restart; resource bounds and growth; docs and comments against
 the code. Write each brief per `review` step 2: the scope, invariants and map
 as item 1, the reviewer's concern as its mandate, and items 3 to 7 as
-`review` gives them. The verdict line is the reviewer's confidence that each
+`review` gives them; leave out item 8, since an audit reviewer records
+nothing. The verdict line is the reviewer's confidence that each
 invariant in its concern holds, not merge or fix first. Reviewers are
 read-only.
 

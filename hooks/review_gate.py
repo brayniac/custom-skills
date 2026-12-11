@@ -5,11 +5,20 @@ PreToolUse hook on Bash. A merge passes only in this form:
 
     gh pr merge <number-or-url> --repo <owner/repo> --match-head-commit <sha> ...
 
-and only when a record for <sha> exists in ~/.claude/cs-reviews/<owner>/<repo>/
-(CS_REVIEW_DIR overrides the root), written by
-skills/review/references/record-review.sh after a review whose verdict was
-merge, or as a waiver the user agreed to. `--match-head-commit` makes GitHub
-refuse the merge if the head moved after the review; the gate needs no network.
+and only when a record in ~/.claude/cs-reviews/<owner>/<repo>/ (CS_REVIEW_DIR
+overrides the root) covers <sha>. record-review.sh in skills/review/references
+writes a record after a review whose verdict was merge, or as a waiver the user
+agreed to; the record's last line holds the verdict and the commit's tree. A
+record covers its own commit and any commit with the same tree, such as an empty
+commit pushed to rerun CI; the gate reads <sha>'s tree with git in the hook's
+working directory, with replace refs off and GIT_NO_LAZY_FETCH set, so git does
+not fetch a missing commit in a partial clone (a git too old to know that
+variable may still fetch, within the 5 second timeout). A record whose last line
+is not `reviewed` or `waived` (a retraction) covers nothing, and a record that
+names a PR (`pr=<n>`) covers only a merge that names that PR by number (`7`,
+`#7`, `007`) or URL, not one by branch name.
+`--match-head-commit` makes GitHub refuse the merge if the head moved after the
+review.
 
 The command is parsed the way the shell would split it, for the forms below.
 Line continuations are joined; `#` comments (a `#` at the start of a word,
@@ -55,6 +64,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 ROOT = os.environ.get("CS_REVIEW_DIR") or os.path.expanduser("~/.claude/cs-reviews")
@@ -76,6 +86,8 @@ SUBST = re.compile(r"`([^`]*)`|\$\(((?:[^()]|\([^()]*\))*)\)")
 API_MERGE = re.compile(r"pulls/[^/\s]+/merge\b|repos/[^/\s]+/[^/\s]+/merges\b|"
                        r"mergepullrequest|enablepullrequestautomerge|enqueuepullrequest", re.I)
 PLACEHOLDER = "__cs_subst__"
+COVERING = {"reviewed", "waived"}
+CWD = None  # the hook's working directory, set by main()
 FORM = ("gh pr merge <number> --repo <owner/repo> --match-head-commit <reviewed-sha> "
         "--squash (or the repo's merge style)")
 
@@ -275,7 +287,7 @@ def check_pr_merge(args, repo):
         i += 1
     if helpw or disable:
         return
-    url = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/\d+", sel or "")
+    url = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)", sel or "")
     if url:
         if repo and norm_repo(repo) != url.group(1).lower():
             raise Refuse(f"the PR URL names {url.group(1)} but --repo names {repo}; gh merges "
@@ -293,15 +305,79 @@ def check_pr_merge(args, repo):
     if not SHA.match(sha):
         raise Refuse(f"--match-head-commit {sha} is not a full 40-character SHA written out "
                      "(a variable is not expanded before the gate reads it).")
-    if not os.path.exists(os.path.join(ROOT, repo, sha)):
-        raise Refuse(
-            f"{repo} {sha[:12]} has no recorded review.\n"
-            f"Run /cs:review on this head (a fresh agent, the `review` skill), answer every "
-            f"finding, and when its verdict is merge, record it:\n"
-            f"  bash {RECORD} {repo} {sha} merge \"<summary>\"\n"
-            f"A commit pushed after the review is a new head and needs its own. For a change "
+    # gh reads `7`, `#7` and `007` as PR 7; a branch name names no number here.
+    num = re.match(r"^#?0*([1-9][0-9]*)$", sel) or (url and re.match(r"0*([1-9][0-9]*)", url.group(2)))
+    pr = num.group(1) if num else None
+    if not covered(repo, sha, pr):
+        flag = f"--pr {pr} " if pr else ""
+        byname = ("" if pr else "This merge names its PR by branch name; a record that names a PR "
+                  "covers only a merge naming that PR by number or URL, so name it that way.\n")
+        raise Refuse(byname +
+            f"{repo} {sha[:12]} has no recorded review, and no recorded commit has its tree. "
+            f"The gate reads the tree with git in the working directory; if this is not a "
+            f"checkout of {repo}, or the commit is not fetched here, it can match only a record "
+            f"of this exact SHA.\n"
+            f"Run /cs:review on this head (a fresh agent, the `review` skill); when its verdict "
+            f"is merge, the reviewer records the head it read:\n"
+            f"  bash {RECORD} {flag}{repo} {sha} merge \"<summary>\"\n"
+            f"A commit pushed after the review that changes a file needs its own. For a change "
             f"with nothing to review, and only if the user agrees:\n"
-            f"  bash {RECORD} {repo} {sha} --waive \"<reason>\"")
+            f"  bash {RECORD} {flag}{repo} {sha} --waive \"<reason>\"")
+
+
+def last_entry(path):
+    """(verdict, tree, pr) from a record's last line; None for a part it lacks."""
+    try:
+        with open(path) as f:
+            lines = [ln.split() for ln in f if ln.strip()]
+    except OSError:
+        return None, None, None
+    if not lines or len(lines[-1]) < 2:
+        return None, None, None
+    fields = lines[-1]
+    tree = fields[2][5:] if len(fields) > 2 and fields[2].startswith("tree=") else None
+    pr = fields[3][3:] if tree and len(fields) > 3 and fields[3].startswith("pr=") else None
+    return fields[1], tree, pr
+
+
+def tree_of(sha):
+    try:
+        # A partial clone would fetch a missing commit, and a replace ref would
+        # substitute another commit's tree.
+        p = subprocess.run(["git", "--no-replace-objects", "rev-parse", "--verify", "-q",
+                            sha + "^{tree}"],
+                           cwd=CWD, capture_output=True, text=True, timeout=5,
+                           env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = p.stdout.strip()
+    return out if p.returncode == 0 and SHA.match(out) else None
+
+
+def covered(repo, sha, pr):
+    """A record for sha whose last verdict covers it, or a covering record of
+    another commit with the same tree; a record naming a PR covers only that
+    PR, and covers nothing when pr (the merged PR's number) is None."""
+    d = os.path.join(ROOT, repo)
+
+    def covers(verdict, rec_pr):
+        return verdict in COVERING and (rec_pr is None or rec_pr == pr)
+    verdict, _, rec_pr = last_entry(os.path.join(d, sha))
+    if covers(verdict, rec_pr):
+        return True
+    tree = tree_of(sha)
+    if not tree:
+        return False
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    for name in names:
+        if SHA.match(name) and name != sha:
+            v, t, p = last_entry(os.path.join(d, name))
+            if covers(v, p) and t == tree:
+                return True
+    return False
 
 
 def check_ssh(args, depth):
@@ -431,8 +507,10 @@ def check(cmd, depth=0):
 
 
 def main():
+    global CWD
     try:
         data = json.load(sys.stdin)
+        CWD = data.get("cwd") or None
         if data.get("tool_name") != "Bash":
             return 0
         cmd = (data.get("tool_input") or {}).get("command", "")

@@ -99,8 +99,9 @@ the body.
 Run `review` on the commits (a fresh agent; its mandates for what breaks, and
 for API and docs when they changed). Answer every finding before pushing:
 fix, dispute with evidence, or defer with the user. Fix commits are part of
-what goes up; if the fixes are more than mechanical, review again. Skip only
-when the user says to, and say so in the step 8 report.
+what goes up; send them back to the reviewer (`review` step 7), which records
+the head it accepts. The PR does not exist yet, so the record has no `--pr`.
+Skip only when the user says to, and say so in the step 8 report.
 
 ## 7. Push and create the PR
 
@@ -121,21 +122,22 @@ enforces the literal terms).
 If a PR already exists for the branch, report its URL instead of creating
 another.
 
-## 8. Record the review, confirm and report
+## 8. Confirm the recorded head and report
 
 ```sh
 git rev-parse HEAD origin/<branch>     # must match
 gh pr view --json url,state,isDraft,headRefOid
 ```
 
-Record the step 6 review against that head (`review` step 8) if its verdict was
-merge and nothing but the mechanical fixes that step allows landed after it; the
-merge gate refuses an unrecorded head. Report the URL to the user, with what the
-review found, how each finding was answered, whether each fix was re-reviewed
-or only reported (never "re-review pending" when none is scheduled), and the
-per-gate lines from `verify`, with any skipped check and why.
-If CI has started, give its state, from commit statuses as well as check
-runs (`merge` step 1). When a reviewer answers, reply with `review` step 7.
+The head must be the SHA the reviewer recorded in step 6, or have its tree
+(`review` step 8); the merge gate refuses anything else. If the head differs,
+send it to the reviewer; do not record it yourself. Report the URL to the user,
+with the recorded SHA, what the review found, how each finding was answered,
+whether each fix was re-reviewed or only reported (never "re-review pending"
+when none is scheduled), and the per-gate lines from `verify`, with any skipped
+check and why. If CI has started, give its state, from commit statuses as well
+as check runs (`merge` step 1). When a reviewer answers, reply with `review`
+step 7.
 
 ## Never
 

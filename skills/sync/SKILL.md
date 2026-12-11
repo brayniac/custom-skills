@@ -107,9 +107,9 @@ run the gates with `verify`.
 
 Push to the branch's own remote (`origin`, the fork, in a fork checkout), with
 no force unless step 2 agreed it. The head has moved, so a review recorded on
-the old head does not cover it: run `review` on the new head before merging.
-Whether the previous review can be carried over is `review` step 8's
-decision. List each conflict and how it was resolved in the PR or the report.
+the old head does not cover it unless the tree is unchanged: run `review` on
+the new head before merging, and its reviewer records it (`review` steps 7
+and 8). List each conflict and how it was resolved in the PR or the report.
 
 ## Never
 

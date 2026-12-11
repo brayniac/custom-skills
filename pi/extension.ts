@@ -83,12 +83,13 @@ export default function (pi: ExtensionAPI) {
 	if (!gate) console.warn(`custom-skills: ${GATE} not found; the review gate is off`);
 
 	// Registered first so it sees the command as the model wrote it.
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
 		if (!gate || event.toolName !== "bash") return undefined;
 		const command = (event.input as { command?: string }).command;
 		if (!command) return undefined;
 		const run = spawnSync("python3", ["-I", GATE], {
-			input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
+			// cwd: the gate reads a commit's tree with git there, as Claude Code's hook input gives it.
+			input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: ctx.cwd }),
 			encoding: "utf-8",
 			timeout: 10_000,
 		});
