@@ -14,7 +14,9 @@ commit pushed to rerun CI; the gate reads <sha>'s tree with git in the hook's
 working directory, with replace refs off and GIT_NO_LAZY_FETCH set, so git does
 not fetch a missing commit in a partial clone (a git too old to know that
 variable may still fetch, within the 5 second timeout). A record whose last line
-is not `reviewed` or `waived` (a retraction) covers nothing.
+is not `reviewed` or `waived` (a retraction) covers nothing, and a record that
+names a PR (`pr=<n>`) covers only a merge of that PR number, when the merge
+names the PR by number or URL.
 `--match-head-commit` makes GitHub refuse the merge if the head moved after the
 review.
 
@@ -303,32 +305,35 @@ def check_pr_merge(args, repo):
     if not SHA.match(sha):
         raise Refuse(f"--match-head-commit {sha} is not a full 40-character SHA written out "
                      "(a variable is not expanded before the gate reads it).")
-    if not covered(repo, sha):
+    pr = sel if re.match(r"^[1-9][0-9]*$", sel) else (re.search(r"/pull/(\d+)", sel) or [None, None])[1]
+    if not covered(repo, sha, pr):
+        flag = f"--pr {pr} " if pr else ""
         raise Refuse(
             f"{repo} {sha[:12]} has no recorded review, and no recorded commit has its tree. "
             f"The gate reads the tree with git in the working directory; if this is not a "
             f"checkout of {repo}, or the commit is not fetched here, it can match only a record "
             f"of this exact SHA.\n"
-            f"Run /cs:review on this head (a fresh agent, the `review` skill), answer every "
-            f"finding, and when its verdict is merge, record it:\n"
-            f"  bash {RECORD} {repo} {sha} merge \"<summary>\"\n"
+            f"Run /cs:review on this head (a fresh agent, the `review` skill); when its verdict "
+            f"is merge, the reviewer records the head it read:\n"
+            f"  bash {RECORD} {flag}{repo} {sha} merge \"<summary>\"\n"
             f"A commit pushed after the review that changes a file needs its own. For a change "
             f"with nothing to review, and only if the user agrees:\n"
-            f"  bash {RECORD} {repo} {sha} --waive \"<reason>\"")
+            f"  bash {RECORD} {flag}{repo} {sha} --waive \"<reason>\"")
 
 
 def last_entry(path):
-    """(verdict, tree or None) from a record's last line, or (None, None)."""
+    """(verdict, tree, pr) from a record's last line; None for a part it lacks."""
     try:
         with open(path) as f:
             lines = [ln.split() for ln in f if ln.strip()]
     except OSError:
-        return None, None
+        return None, None, None
     if not lines or len(lines[-1]) < 2:
-        return None, None
+        return None, None, None
     fields = lines[-1]
     tree = fields[2][5:] if len(fields) > 2 and fields[2].startswith("tree=") else None
-    return fields[1], tree
+    pr = fields[3][3:] if tree and len(fields) > 3 and fields[3].startswith("pr=") else None
+    return fields[1], tree, pr
 
 
 def tree_of(sha):
@@ -345,12 +350,16 @@ def tree_of(sha):
     return out if p.returncode == 0 and SHA.match(out) else None
 
 
-def covered(repo, sha):
+def covered(repo, sha, pr):
     """A record for sha whose last verdict covers it, or a covering record of
-    another commit with the same tree."""
+    another commit with the same tree; a record naming a PR covers only that
+    PR when pr (the merged PR's number, or None) is known."""
     d = os.path.join(ROOT, repo)
-    verdict, _ = last_entry(os.path.join(d, sha))
-    if verdict in COVERING:
+
+    def covers(verdict, rec_pr):
+        return verdict in COVERING and (rec_pr is None or pr is None or rec_pr == pr)
+    verdict, _, rec_pr = last_entry(os.path.join(d, sha))
+    if covers(verdict, rec_pr):
         return True
     tree = tree_of(sha)
     if not tree:
@@ -361,8 +370,8 @@ def covered(repo, sha):
         return False
     for name in names:
         if SHA.match(name) and name != sha:
-            v, t = last_entry(os.path.join(d, name))
-            if v in COVERING and t == tree:
+            v, t, p = last_entry(os.path.join(d, name))
+            if covers(v, p) and t == tree:
                 return True
     return False
 

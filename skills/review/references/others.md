@@ -70,5 +70,5 @@ comments, a review with comments, a review requesting changes, or nothing).
   of the review skill's table: the author's answers, or the user's waiver of
   each open finding, take the place of step 7, step 6's fixes are the
   author's to make (check them as in step 3 here), and the head as it then
-  stands is reviewed and recorded by step 8.
+  stands is reviewed, and recorded by the reviewer, by step 8.
 - **Never push to the author's branch**, including a suggested fix.

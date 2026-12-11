@@ -143,8 +143,9 @@ waiting on the user.
 
 ## 8. Review the head that will merge, then merge
 
-Before merging, run `review` on the PR's current head, answer its findings,
-and record it (`review` step 8). The plugin's merge gate refuses a merge that
+Before merging, run `review` on the PR's current head and answer its findings;
+the reviewer records the head with `--pr <pr>` when its verdict is merge
+(`review` step 8). The plugin's merge gate refuses a merge that
 is not pinned to a recorded head, so merge with `--match-head-commit`; GitHub
 then refuses the merge if anyone pushed after the review:
 

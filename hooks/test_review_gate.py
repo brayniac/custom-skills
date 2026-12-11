@@ -2,8 +2,9 @@
 """Tests for review_gate.py and record-review.sh. Offline: the gate reads the
 command, the record directory, which CS_REVIEW_DIR points at a temporary
 directory, and commit trees from a temporary git repository whose remotes are
-owner/repo and other/x. A `gh` that always fails stands first on PATH, so
-record-review.sh cannot reach GitHub.
+owner/repo and other/x. A stub `gh` stands first on PATH, so record-review.sh
+cannot reach GitHub: `gh pr view` prints $FAKE_PR_HEAD (failing when it is
+unset) and every other call fails.
 
     python3 hooks/test_review_gate.py
 """
@@ -48,7 +49,8 @@ def make_fixture():
     git("commit", "-q", "--allow-empty", "-m", "rerun CI")
     rerun = git("rev-parse", "HEAD")
     FAKE_BIN.mkdir()
-    (FAKE_BIN / "gh").write_text("#!/bin/sh\nexit 1\n")
+    (FAKE_BIN / "gh").write_text('#!/bin/sh\n[ "$1 $2" = "pr view" ] && [ -n "$FAKE_PR_HEAD" ] '
+                                 '&& echo "$FAKE_PR_HEAD" && exit 0\nexit 1\n')
     (FAKE_BIN / "gh").chmod(0o755)
     return a, b, rerun
 
@@ -381,6 +383,36 @@ class Gate(unittest.TestCase):
         p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
+
+    def test_record_review_with_pr_checks_the_head_and_names_the_pr(self):
+        def record_pr(pr, sha, head):
+            env = dict(self.env, **({"FAKE_PR_HEAD": head} if head else {}))
+            return subprocess.run(["bash", str(RECORD), "--pr", pr, "owner/repo", sha, "merge", "ok"],
+                                  capture_output=True, text=True, env=env, cwd=WORK)
+        self.assertNotEqual(record_pr("x", A, A).returncode, 0)
+        self.assertNotEqual(record_pr("7", A, None).returncode, 0)  # gh cannot read the PR
+        p = record_pr("7", A, B)  # the head moved to another tree
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("review the current head", p.stderr)
+        self.assertEqual(record_pr("7", B, RERUN).returncode, 0)  # the head has B's tree
+        line = (pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / B).read_text()
+        self.assertIn(" pr=7 ", line)
+
+    def test_a_record_naming_a_pr_covers_only_that_pr(self):
+        self.record("owner/repo", A, "merge", "ok")  # no PR: covers any
+        path = pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / B
+        tree = git("rev-parse", B + "^{tree}")
+        path.write_text(f"2026-12-11T00:00:00Z reviewed tree={tree} pr=7 ok\n")
+        for pr, sha, blocked in [("7", B, False), ("8", B, True), ("7", RERUN, False),
+                                 ("8", RERUN, True), ("8", A, False)]:
+            self.assertEqual(self.blocked(f"gh pr merge {pr} --repo owner/repo --match-head-commit {sha}"),
+                             blocked, (pr, sha))
+        self.assertTrue(self.blocked(f"gh pr merge https://github.com/owner/repo/pull/8 "
+                                     f"--match-head-commit {B}"))
+        self.assertFalse(self.blocked(f"gh pr merge https://github.com/owner/repo/pull/7 "
+                                      f"--match-head-commit {B}"))
+        rc, err = self.gate(f"gh pr merge 8 --repo owner/repo --match-head-commit {B}")
+        self.assertIn(f"--pr 8 owner/repo {B} merge", err)
 
     def test_an_internal_error_lets_the_command_through(self):
         p = subprocess.run([sys.executable, str(GATE)], input="not json",

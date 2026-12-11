@@ -29,7 +29,8 @@ a new agent (`subagent_type` general-purpose; in pi, the `fresh_agent` tool)
 and give it everything in the brief. For several PRs, one agent per PR, in
 parallel. The reviewer is
 read-only: no push, comment, approve, merge, submitted job or host change; a
-worktree under the scratch directory if it needs a checkout.
+worktree under the scratch directory if it needs a checkout. Its one write is
+the record of step 8, when its verdict is merge.
 
 ## 2. Write the brief
 
@@ -53,6 +54,11 @@ In this order:
    commands run and what they returned, what could not be checked, and a
    one-line verdict (merge, fix first, rebase, close as superseded).
 7. **Permission to say a section is fine**, or the reviewer pads.
+8. **The record command** (step 8), for the reviewer to run after its report
+   when its verdict is merge, with the SHA it read written out:
+   `bash ${CLAUDE_SKILL_DIR}/references/record-review.sh --pr <n> <owner/repo> <sha> merge "<summary>"`,
+   without `--pr <n>` when no PR exists yet. A verdict other than merge is not
+   recorded.
 
 ## 3. Mandate: what breaks (always)
 
@@ -148,49 +154,65 @@ answering a person's or Copilot's review, is
 with the dispositions; an empty list means nothing actionable was found, not
 that the change is correct.
 
-Fix commits have not been reviewed. Review the new head again unless every
-fix is mechanical (a typo, a wrapped line, a renamed reference), and say which
-you decided and why.
+Fix commits have not been reviewed, and a fix that changes a file changes the
+tree, so the reviewer's record no longer covers the head. Send the new head
+and the diff of the fixes to the same reviewer (resume it; in Claude Code,
+SendMessage to its agent id) with the dispositions. It reviews the fixes and,
+when its verdict is merge, records the new head; when every fix is mechanical
+(a typo, a wrapped line, a renamed reference), it checks that they are and
+records. Say which you asked for and why. Start a fresh reviewer when the
+first one cannot be resumed.
 
 ## 8. Record the review
 
-When every finding has a disposition and none that blocks the merge is open,
-record the head, so the merge gate (a PreToolUse hook) lets a merge pinned to
-it through. That is the head the last review read, or, when only mechanical
-fixes (step 7) followed that review, the head with those fixes; then the
-summary names the reviewed SHA and the fixes.
+The reviewer records the head it read, when its verdict is merge, so the merge
+gate (a PreToolUse hook) lets a merge pinned to it through:
 
 ```sh
-bash ${CLAUDE_SKILL_DIR}/references/record-review.sh <owner/repo> <head-sha> merge "<summary>"
+bash ${CLAUDE_SKILL_DIR}/references/record-review.sh --pr <n> <owner/repo> <head-sha> merge "<summary>"
 ```
 
+The session that asked for the review does not run this for a merge verdict:
+not to copy a record onto a new head, not after correcting what a fix-first
+review found, and not for a reviewer that did not run it. A head the reviewer
+did not record goes back to the reviewer (step 7). The session confirms the
+record exists before merging (`ls` the record directory, or let the gate
+refuse) and reports the recorded SHA.
+
 The merge must then pin that head: `gh pr merge <n> --repo <owner/repo>
---match-head-commit <head-sha>`, so GitHub refuses it if the head moved. A
-review whose verdict is "fix first" is not recorded. For a change with nothing
-to review (a version bump, a lockfile refresh), and only when the user agrees,
-record `--waive "<reason>"` in place of `merge "<summary>"`. The record does
-not cover the base: if the base branch moved after the review, check the PR
-still merges and re-review when the base change touches the same files.
+--match-head-commit <head-sha>`, so GitHub refuses it if the head moved. For a
+change with nothing to review (a version bump, a lockfile refresh), and only
+when the user agrees, the session records `--waive "<reason>"` in place of
+`merge "<summary>"`. The record does not cover the base: if the base branch
+moved after the review, check the PR still merges and re-review when the base
+change touches the same files.
 
 The script refuses a SHA that is neither in a local checkout with
 `<owner/repo>` as a remote nor found by `gh api` in `<owner/repo>`, and stores
-the commit's tree. A record covers its commit and any commit with the same
+the commit's tree. With `--pr <n>`, it reads the PR's head with `gh pr view`
+and refuses unless the head is `<head-sha>` or has its tree, and the record
+then covers a merge of that PR only. Pass `--pr` whenever the PR exists; a
+review before the PR is opened (`pr` step 6) records without it. A record covers its commit and any commit with the same
 tree, so an empty commit pushed to rerun CI needs no record of its own: the
 gate reads the new head's tree with git in the working directory and finds the
 reviewed one. A commit that changes any file has a different tree and needs
-its own record: a new review, or the mechanical-fix case above. To withdraw a
-record written in error, run the script with `--retract "<reason>"` in place
-of the verdict; it withdraws every record of that tree. Do not delete record
-files.
+its own record, from the reviewer (step 7). To withdraw a record written in
+error, the session or the reviewer runs the script with `--retract "<reason>"`
+in place of the verdict; it withdraws every record of that tree. Do not delete
+record files.
+
+Nothing enforces who runs the script: the gate sees a record, not its author.
+The rule is that only a reviewer whose verdict was merge writes one.
 
 ## Never
 
 - **Never fork for a review.**
-- **Never merge because the gates are green**, or merge a head that was not
-  the one reviewed.
+- **Never merge because the gates are green**, or merge a head whose tree no
+  reviewer recorded.
 - **Never apply a finding you have not reproduced** when it claims a failure,
   or implement a design finding without the owner's decision.
-- **Never record a review you did not run**, a review with a blocking finding
-  open, or a waiver without the user.
+- **Never record a merge verdict for a reviewer** that did not record it
+  itself, a review with a blocking finding open, or a waiver without the
+  user.
 - **Never ask for "illustrative examples"** of problems; ask for every
   instance.
