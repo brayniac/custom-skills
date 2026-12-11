@@ -172,6 +172,17 @@ record `--waive "<reason>"` in place of `merge "<summary>"`. The record does
 not cover the base: if the base branch moved after the review, check the PR
 still merges and re-review when the base change touches the same files.
 
+The script refuses a SHA that is neither in a local checkout with
+`<owner/repo>` as a remote nor found by `gh api` in `<owner/repo>`, and stores
+the commit's tree. A record covers its commit and any commit with the same
+tree, so an empty commit pushed to rerun CI needs no record of its own: the
+gate reads the new head's tree with git in the working directory and finds the
+reviewed one. A commit that changes any file has a different tree and needs
+its own record: a new review, or the mechanical-fix case above. To withdraw a
+record written in error, run the script with `--retract "<reason>"` in place
+of the verdict; it withdraws every record of that tree. Do not delete record
+files.
+
 ## Never
 
 - **Never fork for a review.**

@@ -149,10 +149,16 @@ agent that skipped the review, not an access control.
 
 When the gate refuses a merge, it prints the command that records a review. For
 a change with nothing to review, the same command takes `--waive "<reason>"` in
-place of the verdict. Records are files under `~/.claude/cs-reviews`
-(`CS_REVIEW_DIR` moves them), so a merge from another machine needs its own
-record there. To turn the gate off, disable the plugin; removing
-`hooks/hooks.json` lasts only until the plugin next updates.
+place of the verdict, and `--retract "<reason>"` withdraws a record and every
+other record of the same tree. The command refuses a SHA that is neither in a
+local checkout with the named repository as a remote nor found by `gh api` in
+that repository. A record covers its commit and any commit with the same tree,
+such as an empty commit pushed to rerun CI; the gate reads the merged commit's
+tree with git in the working directory, so that commit must be fetched there.
+Records are files under `~/.claude/cs-reviews` (`CS_REVIEW_DIR` moves them), so
+a merge from another machine needs its own record there. To turn the gate off,
+disable the plugin; removing `hooks/hooks.json` lasts only until the plugin next
+updates.
 
 ## The confidential guard
 

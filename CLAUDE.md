@@ -85,7 +85,8 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   monitors, or MCP servers to the plugin without deciding that deliberately. The
   plugin has two hooks, both PreToolUse hooks on Bash. The first,
   `hooks/review_gate.py`, refuses a PR merge unless it is pinned with
-  `--match-head-commit` to a head `review`'s `record-review.sh` recorded. It
+  `--match-head-commit` to a head `review`'s `record-review.sh` recorded, or to
+  a commit with the same tree as one (it runs `git rev-parse` to compare). It
   backs up `pr` and `merge`, which run `review`; it is not the review, and it
   does not see a gh alias or gh run from another language.
   `python3 hooks/test_review_gate.py` tests it offline (CI's `test` job runs

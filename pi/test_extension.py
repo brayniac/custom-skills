@@ -8,8 +8,10 @@ pi/, package.json, hooks/review_gate.py or skills/review/ changes:
 A local HTTP server plays an OpenAI-compatible model. Its reply depends on how
 many tool results the request already carries, so one `pi -p` run walks the
 script below: read a SKILL.md, read and run through `${CLAUDE_SKILL_DIR}`,
-attempt an unpinned merge, start three fresh agents, one of which fails. A
-second run sends `/skill:review`. Each request is recorded, and the assertions
+attempt an unpinned merge, start three fresh agents, one of which fails, and
+merge an empty commit whose tree a review record covers (the session directory
+is a git repository, and a stub `gh` stands first on PATH). A second run sends
+`/skill:review`. Each request is recorded, and the assertions
 read what the model was shown. pi runs with its own config directory, which
 installs this checkout as its one package, and a temporary review record
 directory, so nothing installed on this machine is loaded or consulted.
@@ -115,9 +117,38 @@ class Extension(unittest.TestCase):
         cls.env.pop("CS_FRESH_AGENT", None)
         cls.cwd = tmp / "cwd"
         cls.cwd.mkdir()
+        rerun = cls.covered_rerun(tmp)
+        SCRIPT.append(("bash", {"command":
+                                f"gh pr merge 7 --repo owner/repo --match-head-commit {rerun}"}))
 
         cls.tools = cls.run_pi("go")
         cls.skill = cls.run_pi("/skill:review " + ARGS)
+
+    @classmethod
+    def covered_rerun(cls, tmp):
+        """Commit in cls.cwd, record a review of it, add an empty commit on top
+        and return that commit's SHA. Puts a stub gh first on PATH."""
+        genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(cls.cwd), *args], check=True, env=genv,
+                                  capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        (cls.cwd / "f").write_text("one\n")
+        git("add", "f")
+        git("commit", "-q", "-m", "one")
+        reviewed, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+        git("commit", "-q", "--allow-empty", "-m", "rerun CI")
+        records = tmp / "reviews" / "owner" / "repo"
+        records.mkdir(parents=True)
+        (records / reviewed).write_text(f"2026-12-11T00:00:00Z reviewed tree={tree} ok\n")
+        stub = tmp / "bin"
+        stub.mkdir()
+        (stub / "gh").write_text("#!/bin/sh\necho STUB GH RAN\n")
+        (stub / "gh").chmod(0o755)
+        cls.env["PATH"] = f"{stub}{os.pathsep}{cls.env['PATH']}"
+        return git("rev-parse", "HEAD")
 
     @classmethod
     def tearDownClass(cls):
@@ -155,6 +186,11 @@ class Extension(unittest.TestCase):
 
     def test_an_unpinned_merge_is_blocked(self):
         self.assertIn("BLOCKED by the review gate", self.tool_results()[3])
+
+    def test_a_merge_of_a_covered_tree_passes_the_gate(self):
+        result = self.tool_results()[5]
+        self.assertNotIn("BLOCKED", result)
+        self.assertIn("STUB GH RAN", result)
 
     def test_fresh_agents_run_and_cannot_start_agents(self):
         result = self.tool_results()[4]

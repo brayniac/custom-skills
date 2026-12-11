@@ -154,10 +154,13 @@ gh pr merge <pr> --repo <owner/repo> --match-head-commit <head-sha> --squash
 gh pr view <pr> --repo <owner/repo> --json state,mergedAt,baseRefName
 ```
 
-`<head-sha>` is the SHA recorded in `review` step 8, written out in full: the
-gate reads the command before the shell expands a variable, and a SHA taken
-from the PR at merge time pins whatever the head is now, not what was
-reviewed. Use the repo's merge style in place of `--squash`.
+`<head-sha>` is the PR's head, written out in full. It must be the SHA
+recorded in `review` step 8, or a later commit with the same tree, such as an
+empty commit pushed to rerun CI (`git rev-parse <head-sha>^{tree}
+<recorded-sha>^{tree}` prints one tree twice). The gate reads the command
+before the shell expands a variable, so a substituted SHA is refused, and a SHA
+read from the PR without that check pins whatever the head is now, not what
+was reviewed. Use the repo's merge style in place of `--squash`.
 
 Do not use `--auto`: it merges whatever head is current when the checks
 pass, and the gate refuses it.

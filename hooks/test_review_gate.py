@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Tests for review_gate.py and record-review.sh. Offline: the gate reads only
-the command and the record directory, which CS_REVIEW_DIR points at a
-temporary directory.
+"""Tests for review_gate.py and record-review.sh. Offline: the gate reads the
+command, the record directory, which CS_REVIEW_DIR points at a temporary
+directory, and commit trees from a temporary git repository whose remotes are
+owner/repo and other/x. A `gh` that always fails stands first on PATH, so
+record-review.sh cannot reach GitHub.
 
     python3 hooks/test_review_gate.py
 """
@@ -17,7 +19,42 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 GATE = HERE / "review_gate.py"
 RECORD = HERE.parent / "skills" / "review" / "references" / "record-review.sh"
-A, B = "a" * 40, "b" * 40
+FIXTURE = tempfile.TemporaryDirectory()
+WORK = pathlib.Path(FIXTURE.name) / "work"
+FAKE_BIN = pathlib.Path(FIXTURE.name) / "bin"
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(WORK), *args], check=True, capture_output=True,
+                          text=True, env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                                              GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
+                                              GIT_CONFIG_GLOBAL=os.devnull)).stdout.strip()
+
+
+def make_fixture():
+    """A, B: commits with different trees. RERUN: an empty commit on B (B's
+    tree). NOT_HERE: a SHA no repository has."""
+    WORK.mkdir()
+    git("init", "-q")
+    git("remote", "add", "origin", "git@github.com:Owner/Repo.git")
+    git("remote", "add", "other", "https://github.com/other/x")
+    (WORK / "f").write_text("one\n")
+    git("add", "f")
+    git("commit", "-q", "-m", "one")
+    a = git("rev-parse", "HEAD")
+    (WORK / "f").write_text("two\n")
+    git("commit", "-q", "-am", "two")
+    b = git("rev-parse", "HEAD")
+    git("commit", "-q", "--allow-empty", "-m", "rerun CI")
+    rerun = git("rev-parse", "HEAD")
+    FAKE_BIN.mkdir()
+    (FAKE_BIN / "gh").write_text("#!/bin/sh\nexit 1\n")
+    (FAKE_BIN / "gh").chmod(0o755)
+    return a, b, rerun
+
+
+A, B, RERUN = make_fixture()
+NOT_HERE = "a" * 40
 PINNED = f"gh pr merge 7 --repo owner/repo --match-head-commit {A} --squash"
 
 
@@ -32,13 +69,14 @@ def nested(levels):
 class Gate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.env = dict(os.environ, CS_REVIEW_DIR=str(pathlib.Path(self.tmp.name) / "reviews"))
+        self.env = dict(os.environ, CS_REVIEW_DIR=str(pathlib.Path(self.tmp.name) / "reviews"),
+                        PATH=f"{FAKE_BIN}{os.pathsep}{os.environ['PATH']}")
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def gate(self, command, tool="Bash"):
-        data = {"tool_name": tool, "tool_input": {"command": command}, "cwd": self.tmp.name}
+        data = {"tool_name": tool, "tool_input": {"command": command}, "cwd": str(WORK)}
         p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
                            capture_output=True, text=True, env=self.env)
         return p.returncode, p.stderr
@@ -48,7 +86,7 @@ class Gate(unittest.TestCase):
 
     def record(self, *args):
         return subprocess.run(["bash", str(RECORD), *args], capture_output=True,
-                              text=True, env=self.env)
+                              text=True, env=self.env, cwd=WORK)
 
     def test_commands_that_do_not_merge_pass(self):
         for c in ["ls -la", 'echo "run gh pr merge later"', 'git log --grep "gh pr merge"',
@@ -104,6 +142,7 @@ class Gate(unittest.TestCase):
 
     def test_record_review_takes_a_sha_and_a_verdict_of_merge_or_waive(self):
         self.assertNotEqual(self.record("owner/repo", "12", "merge", "ok").returncode, 0)
+        self.assertNotEqual(self.record("owner/repo", NOT_HERE, "merge", "ok").returncode, 0)
         self.assertNotEqual(self.record("owner/repo", A, "fix-first", "x").returncode, 0)
         self.assertNotEqual(self.record("owner/repo", A, "--waive").returncode, 0)
         self.assertEqual(self.record("owner/repo", A, "--waive", "version bump").returncode, 0)
@@ -252,6 +291,96 @@ class Gate(unittest.TestCase):
             self.assertTrue(self.blocked(c), c)
         for c in ["cat <<EOF >notes.md\nthe merge plan\nEOF", "cat >notes.md <<EOF\nthe merge plan\nEOF"]:
             self.assertFalse(self.blocked(c), c)
+
+    def test_record_review_refuses_a_commit_of_another_repository(self):
+        p = self.record("someone/else", A, "merge", "ok")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not a commit in someone/else", p.stderr)
+
+    def test_a_record_covers_a_commit_with_the_same_tree(self):
+        rerun = f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN} --squash"
+        self.assertEqual(self.record("owner/repo", A, "merge", "ok").returncode, 0)
+        self.assertTrue(self.blocked(rerun))  # A's tree differs from RERUN's
+        self.assertEqual(self.record("owner/repo", B, "merge", "ok").returncode, 0)
+        self.assertFalse(self.blocked(rerun))
+        # The tree is read in the hook's working directory; elsewhere only an
+        # exact record passes.
+        data = {"tool_name": "Bash", "tool_input": {"command": rerun}, "cwd": self.tmp.name}
+        p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
+                           capture_output=True, text=True, env=self.env, cwd=self.tmp.name)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not fetched here", p.stderr)
+
+    def test_only_a_last_line_of_reviewed_or_waived_covers(self):
+        path = pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / A
+        path.parent.mkdir(parents=True)
+        tree = git("rev-parse", A + "^{tree}")
+        for line in [f"2026-12-03T00:00:00Z fix-first tree={tree} PR body wrong",
+                     "", "2026-12-03T00:00:00Z"]:
+            path.write_text(line + "\n")
+            self.assertTrue(self.blocked(PINNED), line)
+        path.write_text(f"2026-12-03T00:00:00Z waived tree={tree} lockfile\n")
+        self.assertFalse(self.blocked(PINNED))
+        # A record from before trees were stored still covers its own SHA.
+        path.write_text("2026-12-01T00:00:00Z reviewed no blocking findings\n")
+        self.assertFalse(self.blocked(PINNED))
+        # Nor does a non-covering record lend its tree to another commit.
+        rerun = f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN} --squash"
+        b_tree = git("rev-parse", B + "^{tree}")
+        (path.parent / B).write_text(f"2026-12-03T00:00:00Z fix-first tree={b_tree} x\n")
+        self.assertTrue(self.blocked(rerun))
+
+    def test_a_retracted_record_covers_nothing(self):
+        self.assertNotEqual(self.record("owner/repo", B, "--retract", "x").returncode, 0)
+        self.record("owner/repo", B, "merge", "ok")
+        rerun = f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN} --squash"
+        pinned_b = f"gh pr merge 7 --repo owner/repo --match-head-commit {B} --squash"
+        self.assertFalse(self.blocked(pinned_b))
+        self.assertEqual(self.record("owner/repo", B, "--retract", "recorded in error").returncode, 0)
+        self.assertTrue(self.blocked(pinned_b))
+        self.assertTrue(self.blocked(rerun))
+        self.record("owner/repo", B, "merge", "re-reviewed")
+        self.assertFalse(self.blocked(pinned_b))
+
+    def test_retracting_withdraws_every_record_of_the_tree(self):
+        self.record("owner/repo", B, "merge", "ok")
+        self.record("owner/repo", RERUN, "merge", "copied")
+        self.record("owner/repo", A, "merge", "ok")
+        p = self.record("owner/repo", B, "--retract", "recorded in error")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(f"{RERUN} (same tree)", p.stdout)
+        for sha in (B, RERUN):
+            self.assertTrue(self.blocked(f"gh pr merge 7 --repo owner/repo --match-head-commit {sha}"),
+                            sha)
+        self.assertFalse(self.blocked(PINNED))  # A's tree is another tree
+
+    def test_retracting_reads_past_empty_records_and_bare_tree_lines(self):
+        d = pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo"
+        d.mkdir(parents=True)
+        tree = git("rev-parse", B + "^{tree}")
+        (d / B).write_text(f"2026-12-11T00:00:00Z reviewed tree={tree}\n")  # no summary
+        (d / ("0" * 40)).write_text("")  # sorts before RERUN; an old-style touched record
+        (d / RERUN).write_text(f"2026-12-11T00:00:00Z reviewed  tree={tree}  copied\n")
+        p = self.record("owner/repo", B, "--retract", "recorded in error")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(self.blocked(f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}"))
+
+    def test_a_replace_ref_does_not_lend_a_tree(self):
+        clone = pathlib.Path(self.tmp.name) / "clone"
+        subprocess.run(["git", "clone", "-q", str(WORK), str(clone)], check=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull)
+        (clone / "f").write_text("three\n")
+        subprocess.run(["git", "-C", str(clone), "commit", "-q", "-am", "three"], check=True, env=env)
+        e = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], check=True,
+                           capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(clone), "replace", e, B], check=True)
+        self.record("owner/repo", B, "merge", "ok")
+        data = {"tool_name": "Bash", "cwd": str(clone), "tool_input": {
+            "command": f"gh pr merge 7 --repo owner/repo --match-head-commit {e}"}}
+        p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2)
 
     def test_an_internal_error_lets_the_command_through(self):
         p = subprocess.run([sys.executable, str(GATE)], input="not json",
