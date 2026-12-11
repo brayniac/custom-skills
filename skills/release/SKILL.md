@@ -136,14 +136,14 @@ rather than inferring it either way.
    the release commit: stage the fixed files by name and run `git commit
    --amend --no-edit` (nothing is pushed yet), so the PR stays one commit
    with the step 1, question 4 message. Before amending a changed entry,
-   show the user the entry and ask. Unless every fix is mechanical under
-   `review` step 7, repeat this step's review on the amended commit; here a
-   changed entry is never mechanical. Go to step 8 when a review leads to
-   no amend, or to mechanical fixes only.
+   show the user the entry and ask. Send each amended commit back to the same
+   reviewer (`review` step 7), which records it when it accepts the fixes;
+   a changed entry is never a mechanical fix. Go to step 8 when the reviewer
+   has recorded the commit you will push.
 8. **Push and open the PR** with `gh pr create --base <base>`, titled the same
    as the commit. The body states the version, the changelog section, and what
-   merging will trigger, with no attribution line or session link. Record the
-   last step 7 review against the head you push (`review` step 8).
+   merging will trigger, with no attribution line or session link. Confirm
+   the reviewer's record covers the head you push (`review` step 8).
 9. **Report the PR URL.**
 
 ### Prereleases

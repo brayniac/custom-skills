@@ -150,18 +150,19 @@ agent that skipped the review, not an access control.
 When the gate refuses a merge, it prints the command that records a review. The
 `review` skill has the reviewer agent run it when its verdict is merge, with
 `--pr <n>` when the PR exists; the command then refuses unless the PR's head is
-the SHA or has its tree, and the record covers a merge of that PR only. Nothing
-checks who runs it. For a change with nothing to review, the same command takes
-`--waive "<reason>"` in place of the verdict, and `--retract "<reason>"`
-withdraws a record and every other record of the same tree. The command refuses
-a SHA that is neither in a local checkout with the named repository as a remote
-nor found by `gh api` in that repository. A record covers its commit and any
-commit with the same tree, such as an empty commit pushed to rerun CI; the gate
-reads the merged commit's tree with git in the working directory, so that commit
-must be fetched there. Records are files under `~/.claude/cs-reviews`
-(`CS_REVIEW_DIR` moves them), so a merge from another machine needs its own
-record there. To turn the gate off, disable the plugin; removing
-`hooks/hooks.json` lasts only until the plugin next updates.
+the SHA or has its tree, and the record covers only a merge that names that PR
+by number or URL; a record without `--pr` covers a merge of any PR whose head
+has the same tree. Nothing checks who runs it. For a change with nothing to
+review, the same command takes `--waive "<reason>"` in place of the verdict, and
+`--retract "<reason>"` withdraws a record and every other record of the same
+tree. The command refuses a SHA that is neither in a local checkout with the
+named repository as a remote nor found by `gh api` in that repository. A record
+covers its commit and any commit with the same tree, such as an empty commit
+pushed to rerun CI; the gate reads the merged commit's tree with git in the
+working directory, so that commit must be fetched there. Records are files under
+`~/.claude/cs-reviews` (`CS_REVIEW_DIR` moves them), so a merge from another
+machine needs its own record there. To turn the gate off, disable the plugin;
+removing `hooks/hooks.json` lasts only until the plugin next updates.
 
 ## The confidential guard
 

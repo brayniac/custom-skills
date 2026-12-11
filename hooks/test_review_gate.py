@@ -377,6 +377,16 @@ class Gate(unittest.TestCase):
         e = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], check=True,
                            capture_output=True, text=True).stdout.strip()
         subprocess.run(["git", "-C", str(clone), "replace", e, B], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "up",
+                        "git@github.com:owner/repo.git"], check=True)
+        # Recording E in the clone stores E's own tree, not B's through the replace ref.
+        p = subprocess.run(["bash", str(RECORD), "owner/repo", e, "merge", "x"],
+                           capture_output=True, text=True, env=self.env, cwd=clone)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        e_tree = subprocess.run(["git", "-C", str(clone), "--no-replace-objects", "rev-parse",
+                                 e + "^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
+        self.assertIn(f"tree={e_tree} ", (pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / e).read_text())
+        (pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / e).unlink()
         self.record("owner/repo", B, "merge", "ok")
         data = {"tool_name": "Bash", "cwd": str(clone), "tool_input": {
             "command": f"gh pr merge 7 --repo owner/repo --match-head-commit {e}"}}
@@ -397,6 +407,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(record_pr("7", B, RERUN).returncode, 0)  # the head has B's tree
         line = (pathlib.Path(self.env["CS_REVIEW_DIR"]) / "owner" / "repo" / B).read_text()
         self.assertIn(" pr=7 ", line)
+        p = subprocess.run(["bash", str(RECORD), "owner/repo", B, "merge", "--pr", "8", "x"],
+                           capture_output=True, text=True, env=self.env, cwd=WORK)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("--pr goes first", p.stderr)
 
     def test_a_record_naming_a_pr_covers_only_that_pr(self):
         self.record("owner/repo", A, "merge", "ok")  # no PR: covers any
@@ -407,6 +421,10 @@ class Gate(unittest.TestCase):
                                  ("8", RERUN, True), ("8", A, False)]:
             self.assertEqual(self.blocked(f"gh pr merge {pr} --repo owner/repo --match-head-commit {sha}"),
                              blocked, (pr, sha))
+        for sel, blocked in [("'#8'", True), ("008", True), ("some-branch", True),
+                             ("'#7'", False), ("007", False)]:
+            self.assertEqual(self.blocked(f"gh pr merge {sel} --repo owner/repo --match-head-commit {B}"),
+                             blocked, sel)
         self.assertTrue(self.blocked(f"gh pr merge https://github.com/owner/repo/pull/8 "
                                      f"--match-head-commit {B}"))
         self.assertFalse(self.blocked(f"gh pr merge https://github.com/owner/repo/pull/7 "

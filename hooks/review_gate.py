@@ -15,8 +15,8 @@ working directory, with replace refs off and GIT_NO_LAZY_FETCH set, so git does
 not fetch a missing commit in a partial clone (a git too old to know that
 variable may still fetch, within the 5 second timeout). A record whose last line
 is not `reviewed` or `waived` (a retraction) covers nothing, and a record that
-names a PR (`pr=<n>`) covers only a merge of that PR number, when the merge
-names the PR by number or URL.
+names a PR (`pr=<n>`) covers only a merge that names that PR by number (`7`,
+`#7`, `007`) or URL, not one by branch name.
 `--match-head-commit` makes GitHub refuse the merge if the head moved after the
 review.
 
@@ -305,7 +305,9 @@ def check_pr_merge(args, repo):
     if not SHA.match(sha):
         raise Refuse(f"--match-head-commit {sha} is not a full 40-character SHA written out "
                      "(a variable is not expanded before the gate reads it).")
-    pr = sel if re.match(r"^[1-9][0-9]*$", sel) else (re.search(r"/pull/(\d+)", sel) or [None, None])[1]
+    # gh reads `7`, `#7` and `007` as PR 7; a branch name names no number here.
+    num = re.match(r"^#?0*([1-9][0-9]*)$", sel) or re.search(r"/pull/0*([1-9][0-9]*)", sel)
+    pr = num.group(1) if num else None
     if not covered(repo, sha, pr):
         flag = f"--pr {pr} " if pr else ""
         raise Refuse(
@@ -353,11 +355,11 @@ def tree_of(sha):
 def covered(repo, sha, pr):
     """A record for sha whose last verdict covers it, or a covering record of
     another commit with the same tree; a record naming a PR covers only that
-    PR when pr (the merged PR's number, or None) is known."""
+    PR, and covers nothing when pr (the merged PR's number) is None."""
     d = os.path.join(ROOT, repo)
 
     def covers(verdict, rec_pr):
-        return verdict in COVERING and (rec_pr is None or pr is None or rec_pr == pr)
+        return verdict in COVERING and (rec_pr is None or rec_pr == pr)
     verdict, _, rec_pr = last_entry(os.path.join(d, sha))
     if covers(verdict, rec_pr):
         return True

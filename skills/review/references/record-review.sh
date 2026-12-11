@@ -17,8 +17,9 @@
 # <head-sha> is the full SHA, not a PR number: the PR's head can move between
 # the review and the record. With --pr, the script reads the PR's head with
 # `gh pr view` and refuses unless it is <head-sha> or has the same tree, and
-# the record names the PR: the gate then lets it cover a merge of that PR
-# only. Give --pr whenever the PR exists.
+# the record names the PR: the gate then lets it cover only a merge that names
+# that PR by number or URL. Give --pr whenever the PR exists. A record without
+# it covers a merge of any PR whose head has the same tree.
 #
 # The script refuses a SHA that is neither in a local checkout with
 # <owner/repo> as a remote nor found by `gh api repos/<owner/repo>/commits/<sha>`,
@@ -53,6 +54,7 @@ case $KIND in
     *) echo "error: the verdict is 'merge', '--waive' or '--retract'; a review that found blocking problems is not recorded" >&2; exit 2 ;;
 esac
 [[ -n $* ]] || { echo "error: give a summary (merge) or a reason (--waive, --retract)" >&2; exit 2; }
+[[ $1 != --pr ]] || { echo "error: --pr goes first: record-review.sh --pr <n> <owner/repo> <sha> ..." >&2; exit 2; }
 
 lower=$(tr "[:upper:]" "[:lower:]" <<<"$REPO")
 dir=${CS_REVIEW_DIR:-$HOME/.claude/cs-reviews}/$lower
@@ -90,7 +92,7 @@ if git rev-parse --git-dir >/dev/null 2>&1 &&
 fi
 tree_of() {
     local t=
-    [[ -n $local_checkout ]] && t=$(git rev-parse --verify -q "$1^{tree}" 2>/dev/null || true)
+    [[ -n $local_checkout ]] && t=$(git --no-replace-objects rev-parse --verify -q "$1^{tree}" 2>/dev/null || true)
     [[ -n $t ]] || t=$(gh api "repos/$REPO/commits/$1" --jq .commit.tree.sha 2>/dev/null || true)
     [[ $t =~ ^[0-9a-f]{40}$ ]] && echo "$t"
     return 0

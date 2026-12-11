@@ -32,7 +32,8 @@ Steps 1 to 5 of the review skill, with these differences in the brief:
   git -C <scratch>/pr-<n> rev-parse HEAD     # must equal headRefOid from step 1
   ```
 
-  The reviewer runs nothing that writes outside that worktree.
+  The reviewer runs nothing that writes outside that worktree. Leave out
+  `review` step 2 item 8: this reviewer does not record.
 - The conventions to check against are the repository's written ones (its
   `CLAUDE.md`, `CONTRIBUTING`, style docs, lint configs). The user's own
   preferences apply to the user's repositories, not to another project's.

@@ -29,8 +29,8 @@ a new agent (`subagent_type` general-purpose; in pi, the `fresh_agent` tool)
 and give it everything in the brief. For several PRs, one agent per PR, in
 parallel. The reviewer is
 read-only: no push, comment, approve, merge, submitted job or host change; a
-worktree under the scratch directory if it needs a checkout. Its one write is
-the record of step 8, when its verdict is merge.
+worktree under the scratch directory if it needs a checkout. In steps 1 to 8,
+its one write is the record of step 8, when its verdict is merge.
 
 ## 2. Write the brief
 
@@ -160,8 +160,9 @@ and the diff of the fixes to the same reviewer (resume it; in Claude Code,
 SendMessage to its agent id) with the dispositions. It reviews the fixes and,
 when its verdict is merge, records the new head; when every fix is mechanical
 (a typo, a wrapped line, a renamed reference), it checks that they are and
-records. Say which you asked for and why. Start a fresh reviewer when the
-first one cannot be resumed.
+records. Start a fresh reviewer when the first one cannot be resumed. When the
+findings came from a person or Copilot, they cannot record: run a `review` of
+the new head, whose reviewer records it.
 
 ## 8. Record the review
 
@@ -191,8 +192,11 @@ The script refuses a SHA that is neither in a local checkout with
 `<owner/repo>` as a remote nor found by `gh api` in `<owner/repo>`, and stores
 the commit's tree. With `--pr <n>`, it reads the PR's head with `gh pr view`
 and refuses unless the head is `<head-sha>` or has its tree, and the record
-then covers a merge of that PR only. Pass `--pr` whenever the PR exists; a
-review before the PR is opened (`pr` step 6) records without it. A record covers its commit and any commit with the same
+then covers only a merge that names that PR by number or URL. Pass `--pr`
+whenever the PR exists; a review before the PR is opened (`pr` step 6) records
+without it, and such a record covers a merge of any PR whose head has the same
+tree, whatever its base, until `merge` step 8 reviews the PR and its reviewer
+records with `--pr`. A record covers its commit and any commit with the same
 tree, so an empty commit pushed to rerun CI needs no record of its own: the
 gate reads the new head's tree with git in the working directory and finds the
 reviewed one. A commit that changes any file has a different tree and needs
