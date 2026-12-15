@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Refuse a PR merge unless the merge is pinned to a reviewed head commit.
 
-PreToolUse hook on Bash. A merge passes only in this form:
+PreToolUse hook on Bash (Claude Code) or run_command (Antigravity). A merge
+passes only in this form:
 
     gh pr merge <number-or-url> --repo <owner/repo> --match-head-commit <sha> ...
 
@@ -56,9 +57,11 @@ pass. Not seen: a gh alias, gh run from another language (`python3 -c
 base (`git merge` then `git push origin main`), which is not a PR merge. This is
 a backstop for an agent forgetting the review, not a sandbox.
 
-Blocks with exit 2 and the reason on stderr. A command that mentions a merge
-and does not tokenise (unbalanced quotes) is refused. An internal error in
-this script lets the command through, so a bug here cannot stop all work.
+Blocks with exit 2 and the reason on stderr for Claude Code, or exit 0 with
+`{"decision": "deny", "reason": "..."}` on stdout for Antigravity. A command
+that mentions a merge and does not tokenise (unbalanced quotes) is refused. An
+internal error in this script lets the command through, so a bug here cannot
+stop all work.
 """
 import json
 import os
@@ -68,8 +71,11 @@ import subprocess
 import sys
 
 ROOT = os.environ.get("CS_REVIEW_DIR") or os.path.expanduser("~/.claude/cs-reviews")
-PLUGIN = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__)))
+PLUGIN = (
+    os.environ.get("CLAUDE_PLUGIN_ROOT")
+    or os.environ.get("PLUGIN_ROOT")
+    or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 RECORD = '"' + os.path.join(PLUGIN, "skills", "review", "references", "record-review.sh") + '"'
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 WRAPPERS = {"command", "exec", "env", "nohup", "time", "nice", "sudo"}
@@ -506,25 +512,54 @@ def check(cmd, depth=0):
                     check_ssh(rest[j + 1:], depth)
 
 
+def parse_hook_input(data):
+    """Return (is_antigravity, command, cwd) for a Claude Code or Antigravity
+    PreToolUse payload; command is None when the tool call is not a shell
+    command."""
+    if isinstance(data.get("toolCall"), dict):
+        tc = data["toolCall"]
+        if tc.get("name") != "run_command":
+            return True, None, None
+        cmd = (tc.get("args") or {}).get("CommandLine", "")
+        cwd = data.get("cwd") or None
+        if not cwd:
+            ws = data.get("workspacePaths") or []
+            if ws and isinstance(ws[0], str):
+                cwd = ws[0]
+        return True, cmd, cwd
+    if data.get("tool_name") != "Bash":
+        return False, None, None
+    cmd = (data.get("tool_input") or {}).get("command", "")
+    return False, cmd, data.get("cwd") or None
+
+
 def main():
     global CWD
+    is_agy = False
     try:
         data = json.load(sys.stdin)
-        CWD = data.get("cwd") or None
-        if data.get("tool_name") != "Bash":
-            return 0
-        cmd = (data.get("tool_input") or {}).get("command", "")
+        is_agy, cmd, CWD = parse_hook_input(data)
         if not cmd:
+            if is_agy:
+                print("{}")
             return 0
     except Exception:
         return 0
     try:
         check(cmd)
     except Refuse as r:
-        print(f"BLOCKED by the review gate: {r}", file=sys.stderr)
+        msg = f"BLOCKED by the review gate: {r}"
+        if is_agy:
+            print(json.dumps({"decision": "deny", "reason": msg}))
+            return 0
+        print(msg, file=sys.stderr)
         return 2
     except Exception:
+        if is_agy:
+            print("{}")
         return 0
+    if is_agy:
+        print("{}")
     return 0
 
 

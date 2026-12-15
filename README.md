@@ -1,9 +1,10 @@
 # custom-skills
 
-A personal library of agent skills, packaged as a Claude Code plugin. This
-repository is both the plugin and the marketplace it is installed from. Each
-skill is a directory under `skills/` holding a `SKILL.md`; Claude Code lists it
-as `cs:<name>` and loads its instructions when the skill is invoked.
+A personal library of agent skills, packaged for Claude Code, Antigravity and
+pi. This repository is both the plugin and the Claude Code marketplace it is
+installed from. Each skill is a directory under `skills/` holding a `SKILL.md`;
+Claude Code lists it as `cs:<name>` and loads its instructions when the skill
+is invoked.
 
 ## Install
 
@@ -82,6 +83,35 @@ is installed, remove the server so the skills are not listed twice:
 claude mcp remove custom-skills --scope user
 rm -f ~/.cargo/bin/custom-skills-mcp
 ```
+
+### Antigravity
+
+The repository is also an Antigravity plugin (`.antigravity-plugin/plugin.json`
+and root `hooks.json`). Install it from a checkout:
+
+```sh
+agy plugin install /path/to/custom-skills
+```
+
+Or load it live in place from your checkout by adding the parent directory to
+`~/.gemini/config/plugins.json`:
+
+```json
+{
+  "entries": [
+    { "path": "/path/to/parent-of-custom-skills", "include_only": ["custom-skills"] }
+  ]
+}
+```
+
+Both `PreToolUse` guards (`hooks/review_gate.py` and
+`hooks/confidential_guard.py`) are wired through root `hooks.json` on
+`run_command` and accept both Claude Code and Antigravity hook payloads.
+`confidential_guard.py` reads `confidential-terms.txt` and
+`confidential-detail-repos.txt` from `$CLAUDE_CONFIG_DIR` when set, else from
+`~/.gemini/config/` when `confidential-terms.txt` is present there, falling
+back to `~/.claude/` so existing Claude Code lists protect Antigravity sessions
+too.
 
 ### Pi
 

@@ -441,6 +441,36 @@ class Gate(unittest.TestCase):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 0)
 
+    def agy_gate(self, command, tool="run_command", cwd=WORK):
+        data = {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command}},
+        }
+        if cwd is not None:
+            data["cwd"] = str(cwd)
+        p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_antigravity_payload_denies_unreviewed_merge_and_allows_reviewed(self):
+        # Non-shell tool is allowed with empty JSON object.
+        self.assertEqual(self.agy_gate("gh pr merge 7 --repo owner/repo", tool="read_file"), {})
+        # Unpinned merge is denied with decision: deny and reason on stdout (exit 0).
+        denied = self.agy_gate("gh pr merge 7 --repo owner/repo")
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("BLOCKED by the review gate", denied["reason"])
+        # Reviewed pinned merge is allowed.
+        self.record("owner/repo", A, "merge", "ok")
+        self.assertEqual(self.agy_gate(PINNED), {})
+        # Same-tree rerun commit is allowed using cwd from the hook payload even
+        # when the hook process's own cwd is elsewhere (e.g. plugin root).
+        self.record("owner/repo", B, "merge", "ok")
+        self.assertEqual(
+            self.agy_gate(f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}"),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

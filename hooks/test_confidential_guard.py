@@ -475,6 +475,69 @@ class Guard(unittest.TestCase):
                            capture_output=True, text=True, env=self.env)
         self.assertAllowed(r)
 
+    def agy_guard(self, command, env=None, tool="run_command", cwd=None, proc_cwd=None):
+        data = {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command}},
+        }
+        if cwd is not None:
+            data["cwd"] = str(cwd)
+        p = subprocess.run(
+            [sys.executable, str(GUARD)], input=json.dumps(data), capture_output=True,
+            text=True, env=env or self.env, cwd=proc_cwd or self.cwd)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_antigravity_payload_denies_and_allows_via_json_stdout(self):
+        # Other tools and non-publishing commands return {}.
+        self.assertEqual(self.agy_guard(f'gh pr create --repo owner/public --title "{TERM}"', tool="read_file"), {})
+        self.assertEqual(self.agy_guard(f"grep -r {TERM} ."), {})
+        # Listed repo is allowed.
+        self.assertEqual(
+            self.agy_guard(f'gh pr create --repo owner/private-notes --title "{TERM}"'), {})
+        # Unlisted repo is denied with exit 0 and JSON decision: deny.
+        denied = self.agy_guard(f'gh pr create --repo owner/public --title "{TERM} cache run"')
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("BLOCKED", denied["reason"])
+        self.assertIn(TERM, denied["reason"])
+        self.assertIn("owner/public [PUBLIC]", denied["reason"])
+
+    def test_antigravity_resolves_relative_body_file_against_hook_cwd(self):
+        # Antigravity runs the hook with process cwd = plugin dir and passes
+        # the agent's cwd in the payload; relative --body-file resolves there.
+        plugin_dir = self.root / "plugin"
+        plugin_dir.mkdir()
+        body = self.cwd / "pr-body.md"
+        body.write_text(f"Notes about {TERM}\n")
+        denied = self.agy_guard(
+            "gh pr create --repo owner/public --title ok --body-file pr-body.md",
+            cwd=self.cwd, proc_cwd=plugin_dir)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn(TERM, denied["reason"])
+
+    def test_antigravity_prefers_gemini_config_and_falls_back_to_claude(self):
+        fake_home = self.root / "home"
+        claude_dir = fake_home / ".claude"
+        claude_dir.mkdir(parents=True)
+        (claude_dir / "confidential-terms.txt").write_text("claudeterm\n")
+        env = {k: v for k, v in self.env.items() if k != "CLAUDE_CONFIG_DIR"}
+        env["HOME"] = str(fake_home)
+        # Without ~/.gemini/config/confidential-terms.txt, falls back to ~/.claude.
+        denied = self.agy_guard(
+            'gh pr create --repo owner/public --title "claudeterm"', env=env)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("claudeterm", denied["reason"])
+        # With ~/.gemini/config/confidential-terms.txt present, uses it instead.
+        gemini_dir = fake_home / ".gemini" / "config"
+        gemini_dir.mkdir(parents=True)
+        (gemini_dir / "confidential-terms.txt").write_text("agyterm\n")
+        self.assertEqual(
+            self.agy_guard('gh pr create --repo owner/public --title "claudeterm"', env=env), {})
+        denied_agy = self.agy_guard(
+            'gh pr create --repo owner/public --title "agyterm"', env=env)
+        self.assertEqual(denied_agy["decision"], "deny")
+        self.assertIn("agyterm", denied_agy["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

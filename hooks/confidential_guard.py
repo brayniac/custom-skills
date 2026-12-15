@@ -7,15 +7,16 @@ gate -- a private repo nobody has thought about is still a repo nobody has
 thought about -- but it is reported in the message, because PUBLIC changes how
 urgently you care.
 
-PreToolUse hook on Bash, firing only on commands that publish (gh issue/pr
-create|edit|comment|review|merge|close|reopen, git commit, git push). Scans
-the command text, including heredoc bodies, and any --body-file / -F
-referenced file.
+PreToolUse hook on Bash (Claude Code) or run_command (Antigravity), firing only
+on commands that publish (gh issue/pr create|edit|comment|review|merge|close|reopen,
+git commit, git push). Scans the command text, including heredoc bodies, and any
+--body-file / -F referenced file.
 
 Reads confidential-terms.txt and confidential-detail-repos.txt from the
-profile's config directory ($CLAUDE_CONFIG_DIR, else ~/.claude): one entry per
-line, `#` starts a comment. With no terms file, or an empty one, it allows
-everything.
+profile's config directory ($CLAUDE_CONFIG_DIR, else for Antigravity
+~/.gemini/config when confidential-terms.txt is there, else ~/.claude): one
+entry per line, `#` starts a comment. With no terms file, or an empty one, it
+allows everything.
 
 Fails open on internal errors: a bug here must not wedge normal work. It only
 blocks on a positive term match. A publishing command whose repo it cannot
@@ -23,9 +24,19 @@ work out counts as reaching an unknown repo, which is not on the list.
 """
 import json, os, re, shlex, subprocess, sys
 
-# Each Claude Code profile keeps its own lists, in the profile's config
-# directory: CLAUDE_CONFIG_DIR, or ~/.claude when it is unset.
-CONFIG_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+def resolve_config_dir(is_agy):
+    """Config directory holding confidential-terms.txt and friends."""
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        return os.environ["CLAUDE_CONFIG_DIR"]
+    if is_agy:
+        agy_dir = os.path.expanduser("~/.gemini/config")
+        if os.path.exists(os.path.join(agy_dir, "confidential-terms.txt")):
+            return agy_dir
+    return os.path.expanduser("~/.claude")
+
+
+# Default config directory (updated in main() for Antigravity when needed).
+CONFIG_DIR = resolve_config_dir(False)
 TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
 PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
 VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
@@ -469,52 +480,87 @@ def body_files(cmd):
     return re.findall(r"(?:--body-file|-F)\s+(\S+)", cmd)
 
 
+def parse_hook_input(data):
+    """Return (is_antigravity, command, cwd) for a Claude Code or Antigravity
+    PreToolUse payload; command is None when the tool call is not a shell
+    command."""
+    if isinstance(data.get("toolCall"), dict):
+        tc = data["toolCall"]
+        if tc.get("name") != "run_command":
+            return True, None, None
+        cmd = (tc.get("args") or {}).get("CommandLine", "")
+        cwd = data.get("cwd") or ""
+        if not cwd:
+            ws = data.get("workspacePaths") or []
+            if ws and isinstance(ws[0], str):
+                cwd = ws[0]
+        return True, cmd, cwd
+    if data.get("tool_name") != "Bash":
+        return False, None, ""
+    cmd = (data.get("tool_input") or {}).get("command", "")
+    return False, cmd, data.get("cwd") or ""
+
+
+def allow(is_agy):
+    if is_agy:
+        print("{}")
+    return 0
+
+
 def main():
+    global CONFIG_DIR, TERMS, PERMIT, VIS_CACHE
     try:
         data = json.load(sys.stdin)
     except Exception:
         return 0
-    if data.get("tool_name") != "Bash":
-        return 0
-    cmd = (data.get("tool_input") or {}).get("command", "")
+    is_agy, cmd, raw_cwd = parse_hook_input(data)
     if not cmd or not (GH_WORD.search(cmd) or GIT_ANYWHERE.search(cmd)):
-        return 0
+        return allow(is_agy)
+
+    CONFIG_DIR = resolve_config_dir(is_agy)
+    TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
+    PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
+    VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
 
     terms = load(TERMS)
     if not terms:
-        return 0
+        return allow(is_agy)
 
-    cwd = os.path.join(os.getcwd(), data.get("cwd") or "")
+    cwd = os.path.join(os.getcwd(), raw_cwd)
     publishes, repos, unknown = target_repos(cmd, cwd)
     if not publishes:
-        return 0
+        return allow(is_agy)
     permitted = {r.lower() for r in load(PERMIT)}
     external = sorted(r for r in repos if r not in permitted)
     if not external and not unknown:
-        return 0
+        return allow(is_agy)
 
     haystack = cmd
     for f in body_files(cmd):
         try:
-            haystack += "\n" + open(f, errors="replace").read()
+            haystack += "\n" + open(os.path.join(cwd, f), errors="replace").read()
         except Exception:
             pass
 
     hits = sorted({t for t in terms if re.search(re.escape(t), haystack, re.I)})
     if not hits:
-        return 0
+        return allow(is_agy)
 
     labelled = ", ".join([f"{r} [{visibility(r)}]" for r in external]
                          + (["an unknown repo"] if unknown else []))
-    print(
+    msg = (
         f"BLOCKED: confidential term(s) {', '.join(hits)} in a command that "
         f"publishes to {labelled}.\n"
         f"Engagement detail is permitted only in repos we have named. Describe "
         f"the workload generically instead (e.g. 'a cache workload', 'a storage "
         f"characterisation run'). Instance types, block sizes, rates and "
         f"latencies are fine.\n"
-        f"If engagement detail belongs there, add the repo to {PERMIT}.",
-        file=sys.stderr)
+        f"If engagement detail belongs there, add the repo to {PERMIT}."
+    )
+    if is_agy:
+        print(json.dumps({"decision": "deny", "reason": msg}))
+        return 0
+    print(msg, file=sys.stderr)
     return 2
 
 

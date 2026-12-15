@@ -1,16 +1,17 @@
 # custom-skills
 
-A personal library of agent skills, packaged as a Claude Code plugin. The
-repository root is both the plugin (`.claude-plugin/plugin.json`) and its
-marketplace (`.claude-plugin/marketplace.json`, named `custom-skills`). Each
-`skills/<name>/SKILL.md` is listed as `cs:<name>`: the prefix is the `name` in
-`plugin.json`, kept short because it is typed before every skill, while the
-marketplace and its entry stay `custom-skills`, so installs are
-`custom-skills@custom-skills`. The Rust crate at
-the root is not part of the plugin: it is `skillcheck`, which refuses a skills
-tree Claude Code would load wrongly. The root is also a pi package
-(`package.json`): pi loads the same `skills/` and `pi/extension.ts`, which
-supplies what Claude Code does for the skills and pi does not.
+A personal library of agent skills, packaged as a Claude Code plugin, an
+Antigravity plugin (`.antigravity-plugin/plugin.json` and root `hooks.json`),
+and a pi package (`package.json`). The repository root is both the plugin
+(`.claude-plugin/plugin.json`) and its Claude Code marketplace
+(`.claude-plugin/marketplace.json`, named `custom-skills`). Each
+`skills/<name>/SKILL.md` is listed as `cs:<name>` in Claude Code: the prefix is
+the `name` in `.claude-plugin/plugin.json`, kept short because it is typed
+before every skill, while the marketplace and its entry stay `custom-skills`,
+so installs are `custom-skills@custom-skills`. The Rust crate at the root is
+not part of the plugin: it is `skillcheck`, which refuses a skills tree Claude
+Code would load wrongly. Pi loads the same `skills/` and `pi/extension.ts`,
+which supplies what Claude Code does for the skills and pi does not.
 
 Most work here is **writing skills**. README.md covers install, updating, and
 moving from the old MCP server. This file covers what is not obvious from the
@@ -26,6 +27,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 claude plugin validate .                           # manifests only
+agy plugin validate .                              # Antigravity manifest and hooks
 ```
 
 Changing `hooks/`, also run `python3 hooks/test_review_gate.py` and
@@ -37,10 +39,10 @@ installed.
 GitHub Actions (`.github/workflows/ci.yml`) runs the first four and both hook
 tests on every pull request and every push to `main`, as the jobs `check`
 (skillcheck), `lint` (fmt and clippy) and `test` (cargo test and the hook
-tests). `claude plugin validate` needs Claude Code and `pi/test_extension.py`
-needs pi; the runners have neither, so run them locally when a manifest or
-the pi extension changes. The validator's "No version specified" warning is
-expected: see Invariants.
+tests). `claude plugin validate` needs Claude Code, `agy plugin validate` needs
+Antigravity and `pi/test_extension.py` needs pi; the runners have none of them,
+so run them locally when a manifest, `hooks.json` or the pi extension changes.
+The validator's "No version specified" warning is expected: see Invariants.
 
 `claude plugin validate` does not look inside skills. It passed a copy of this
 repository with a skill whose frontmatter was not valid YAML, a skill whose
@@ -83,7 +85,9 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
 - **Skills do not act when loaded.** A skill returns instructions; a script
   beside it runs only when the body tells the agent to run it. Do not add hooks,
   monitors, or MCP servers to the plugin without deciding that deliberately. The
-  plugin has two hooks, both PreToolUse hooks on Bash. The first,
+  plugin has two hooks, both PreToolUse hooks on `Bash` (Claude Code, via
+  `hooks/hooks.json`) and `run_command` (Antigravity, via root `hooks.json`).
+  The first,
   `hooks/review_gate.py`, refuses a PR merge unless it is pinned with
   `--match-head-commit` to a head `review`'s `record-review.sh` recorded, or to
   a commit with the same tree as one (it runs `git rev-parse` to compare). It
@@ -99,9 +103,11 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   text or `--body-file` contains a term from the profile's
   `confidential-terms.txt`, unless every repository it could reach is in
   `confidential-detail-repos.txt`. Both files are read from
-  `$CLAUDE_CONFIG_DIR`, else `~/.claude`, so each Claude Code profile has its
-  own lists; with no terms file it allows everything. It fails open on its own
-  errors.
+  `$CLAUDE_CONFIG_DIR`, else for Antigravity `~/.gemini/config` when
+  `confidential-terms.txt` is present there, else `~/.claude`, so each
+  profile has its own lists and existing Claude Code lists protect Antigravity
+  sessions by default; with no terms file it allows everything. It fails open
+  on its own errors.
   It matches the space-separated forms `--body-file <path>` and `-F <path>`
   and only the first `--repo <owner/name>`, and it resolves remotes from its
   own working directory (the project directory), so it does not cover
@@ -181,11 +187,13 @@ a one-off session, `claude --plugin-dir .`.
 
 | Path | Responsibility |
 | --- | --- |
-| `.claude-plugin/plugin.json` | Plugin manifest |
+| `.claude-plugin/plugin.json` | Claude Code plugin manifest |
 | `.claude-plugin/marketplace.json` | The `custom-skills` marketplace, with this repository as its one plugin (`"source": "./"`) |
+| `.antigravity-plugin/plugin.json` | Antigravity plugin manifest |
+| `hooks.json` | Antigravity `PreToolUse` hook config (runs `hooks/review_gate.py` and `hooks/confidential_guard.py` on `run_command`) |
 | `skills/` | The skills |
 | `.github/workflows/ci.yml` | CI: skillcheck, fmt, clippy, cargo test and the hook tests |
-| `hooks/` | `hooks.json`, the review gate (`review_gate.py`) and the confidential guard (`confidential_guard.py`), each with its test |
+| `hooks/` | Claude Code `hooks.json`, the review gate (`review_gate.py`) and the confidential guard (`confidential_guard.py`), each with its test |
 | `package.json` | The pi package manifest: the skills and `pi/extension.ts` |
 | `pi/` | The pi extension and its end-to-end test |
 | `src/skill.rs` | The rules `skillcheck` enforces, and their tests |
