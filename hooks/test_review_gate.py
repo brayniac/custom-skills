@@ -441,6 +441,72 @@ class Gate(unittest.TestCase):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 0)
 
+    def agy_gate(self, command, tool="run_command", cwd=WORK, workspace_paths=None, env=None):
+        data = {
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command}},
+        }
+        if cwd is not None:
+            data["cwd"] = str(cwd)
+        if workspace_paths is not None:
+            data["workspacePaths"] = [str(p) for p in workspace_paths]
+        p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
+                           capture_output=True, text=True, env=env or self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_antigravity_payload_denies_unreviewed_merge_and_allows_reviewed(self):
+        # Non-shell tool is allowed with empty JSON object.
+        self.assertEqual(self.agy_gate("gh pr merge 7 --repo owner/repo", tool="read_file"), {})
+        # Unpinned merge is denied with decision: deny and reason on stdout (exit 0).
+        denied = self.agy_gate("gh pr merge 7 --repo owner/repo")
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("BLOCKED by the review gate", denied["reason"])
+        # Reviewed pinned merge is allowed.
+        self.record("owner/repo", A, "merge", "ok")
+        self.assertEqual(self.agy_gate(PINNED), {})
+        # Same-tree rerun commit is allowed using cwd from the hook payload even
+        # when the hook process's own cwd is elsewhere (e.g. plugin root).
+        self.record("owner/repo", B, "merge", "ok")
+        self.assertEqual(
+            self.agy_gate(f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}"),
+            {},
+        )
+        # When cwd is absent, workspacePaths[0] supplies the repo working directory.
+        self.assertEqual(
+            self.agy_gate(
+                f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}",
+                cwd=None, workspace_paths=[WORK],
+            ),
+            {},
+        )
+
+    def test_antigravity_plugin_root_and_malformed_payloads(self):
+        # PLUGIN_ROOT is used when CLAUDE_PLUGIN_ROOT is unset.
+        env = {k: v for k, v in self.env.items() if k != "CLAUDE_PLUGIN_ROOT"}
+        env["PLUGIN_ROOT"] = "/opt/agy-plugin"
+        denied = self.agy_gate(PINNED, env=env)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("/opt/agy-plugin/skills/review/references/record-review.sh", denied["reason"])
+        # Malformed Antigravity fields do not crash; non-string cwd/workspacePaths
+        # still allow a normal deny on an unpinned merge, and non-dict args returns {}.
+        p = subprocess.run(
+            [sys.executable, str(GATE)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": "not-a-dict"}}),
+            capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {})
+        p2 = subprocess.run(
+            [sys.executable, str(GATE)],
+            input=json.dumps({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 7 --repo owner/repo"}},
+                "cwd": 123,
+                "workspacePaths": "/tmp",
+            }),
+            capture_output=True, text=True, env=self.env)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(json.loads(p2.stdout)["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

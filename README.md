@@ -1,9 +1,10 @@
 # custom-skills
 
-A personal library of agent skills, packaged as a Claude Code plugin. This
-repository is both the plugin and the marketplace it is installed from. Each
-skill is a directory under `skills/` holding a `SKILL.md`; Claude Code lists it
-as `cs:<name>` and loads its instructions when the skill is invoked.
+A personal library of agent skills, packaged for Claude Code, Antigravity and
+pi. This repository is both the plugin and the Claude Code marketplace it is
+installed from. Each skill is a directory under `skills/` holding a `SKILL.md`;
+Claude Code lists it as `cs:<name>` and loads its instructions when the skill
+is invoked.
 
 ## Install
 
@@ -83,6 +84,35 @@ claude mcp remove custom-skills --scope user
 rm -f ~/.cargo/bin/custom-skills-mcp
 ```
 
+### Antigravity
+
+The repository is also an Antigravity plugin (`.antigravity-plugin/plugin.json`
+and root `hooks.json`). Install it from a checkout:
+
+```sh
+agy plugin install /path/to/custom-skills
+```
+
+Or load it live in place from your checkout by adding the parent directory to
+`~/.gemini/config/plugins.json`:
+
+```json
+{
+  "entries": [
+    { "path": "/path/to/parent-of-custom-skills", "include_only": ["custom-skills"] }
+  ]
+}
+```
+
+Both `PreToolUse` hooks (`hooks/review_gate.py` and
+`hooks/confidential_guard.py`) are wired through root `hooks.json` on
+`run_command` and accept both Claude Code and Antigravity hook payloads. For
+Antigravity payloads, `confidential_guard.py` reads both
+`confidential-terms.txt` and `confidential-detail-repos.txt` from
+`$CLAUDE_CONFIG_DIR` when set, else from `~/.gemini/config/` when
+`confidential-terms.txt` is present there, else from `~/.claude/` so existing
+Claude Code lists protect Antigravity sessions by default.
+
 ### Pi
 
 The repository is also a [pi](https://pi.dev) package (`package.json`). Install
@@ -120,9 +150,9 @@ Claude Code does for these skills and pi does not:
 
 ## The review gate
 
-The plugin installs two hooks. The first refuses a PR merge from a Bash command
-unless the merge is pinned to a head commit with a review recorded on this
-machine:
+The plugin installs two hooks. The first refuses a PR merge from a `Bash`
+(Claude Code) or `run_command` (Antigravity) call unless the merge is pinned to
+a head commit with a review recorded on this machine:
 
 ```sh
 gh pr merge <n> --repo <owner/repo> --match-head-commit <sha> --squash
@@ -162,13 +192,14 @@ pushed to rerun CI; the gate reads the merged commit's tree with git in the
 working directory, so that commit must be fetched there. Records are files under
 `~/.claude/cs-reviews` (`CS_REVIEW_DIR` moves them), so a merge from another
 machine needs its own record there. To turn the gate off, disable the plugin;
-removing `hooks/hooks.json` lasts only until the plugin next updates.
+removing `hooks/hooks.json` or root `hooks.json` lasts only until the plugin
+next updates.
 
 ## The confidential guard
 
 The second hook keeps named terms (a client, an engagement, a product under
 test) out of repositories that have not been cleared for them. It fires on a
-Bash command that publishes: `gh issue|pr` with `create`, `edit`, `comment`,
+`Bash` (Claude Code) or `run_command` (Antigravity) call that publishes: `gh issue|pr` with `create`, `edit`, `comment`,
 `review`, `merge`, `close` or `reopen`, `git commit` or `git push`. `gh api`
 is not covered. It searches the command, including heredoc bodies, and any
 `--body-file` or `-F` file for the terms in `confidential-terms.txt`,
@@ -214,10 +245,12 @@ line, keep the base. A line the walk splits differently from bash (a quoted
 publishers while the relaxation applies. A `git` publish made from outside any
 repository is an unknown repository even when the walk resolves it.
 
-Both files live in the Claude Code profile's config directory,
-`$CLAUDE_CONFIG_DIR` or `~/.claude`, so two profiles can carry different
-lists. One entry per line; `#` starts a comment. Repositories are
-`owner/name`. With no terms file the hook allows everything. Repository
+Both files live in the profile's config directory: `$CLAUDE_CONFIG_DIR` when
+set, else `~/.gemini/config` for Antigravity when `confidential-terms.txt` is
+present there, else `~/.claude`. Both `confidential-terms.txt` and
+`confidential-detail-repos.txt` come from that one directory, so profiles can
+carry different lists. One entry per line; `#` starts a comment. Repositories
+are `owner/name`. With no terms file the hook allows everything. Repository
 visibility, cached in `.repo-visibility-cache` in the same directory, is
 reported in the refusal and does not decide it.
 
@@ -269,19 +302,22 @@ python3 hooks/test_review_gate.py  # the review gate, offline
 python3 hooks/test_confidential_guard.py  # the confidential guard, offline
 python3 pi/test_extension.py      # the pi extension; needs pi
 claude plugin validate .          # manifests; a missing-version warning is expected
+agy plugin validate .             # Antigravity manifest and hooks; missing-version and hooks/hooks.json warnings are expected
 ```
 
-GitHub Actions runs all but the last two (`.github/workflows/ci.yml`).
+GitHub Actions runs all but the last three (`.github/workflows/ci.yml`).
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `.claude-plugin/plugin.json` | The plugin manifest |
+| `.claude-plugin/plugin.json` | Claude Code plugin manifest |
 | `.claude-plugin/marketplace.json` | The `custom-skills` marketplace, listing this repository as its one plugin |
+| `.antigravity-plugin/plugin.json` | Antigravity plugin manifest |
+| `hooks.json` | Antigravity `PreToolUse` hook config (runs `hooks/review_gate.py` and `hooks/confidential_guard.py` on `run_command`) |
 | `skills/` | The skills |
 | `.github/workflows/ci.yml` | CI on GitHub Actions |
-| `hooks/` | `hooks.json`, the review gate (`review_gate.py`) and the confidential guard (`confidential_guard.py`), each with its test |
+| `hooks/` | Claude Code `hooks.json`, the review gate (`review_gate.py`) and the confidential guard (`confidential_guard.py`), each with its test |
 | `package.json` | The pi package manifest |
 | `pi/` | The pi extension (`extension.ts`) and its test |
 | `src/skill.rs` | The rules `skillcheck` enforces, and their tests |

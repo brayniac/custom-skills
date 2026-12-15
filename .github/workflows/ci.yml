@@ -1,6 +1,7 @@
-# The repository's checks. `claude plugin validate` and pi/test_extension.py
-# need Claude Code and pi, which the runners do not have; run them locally when
-# a manifest or the pi extension changes (CLAUDE.md, Checks).
+# The repository's checks. `claude plugin validate`, `agy plugin validate` and
+# pi/test_extension.py need Claude Code, Antigravity and pi, which the runners
+# do not have; run them locally when a manifest, hooks.json or the pi extension
+# changes (CLAUDE.md, Checks).
 name: ci
 
 on:
