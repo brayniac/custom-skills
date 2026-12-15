@@ -441,15 +441,17 @@ class Gate(unittest.TestCase):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 0)
 
-    def agy_gate(self, command, tool="run_command", cwd=WORK):
+    def agy_gate(self, command, tool="run_command", cwd=WORK, workspace_paths=None, env=None):
         data = {
             "hookEventName": "PreToolUse",
             "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command}},
         }
         if cwd is not None:
             data["cwd"] = str(cwd)
+        if workspace_paths is not None:
+            data["workspacePaths"] = [str(p) for p in workspace_paths]
         p = subprocess.run([sys.executable, str(GATE)], input=json.dumps(data),
-                           capture_output=True, text=True, env=self.env)
+                           capture_output=True, text=True, env=env or self.env)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
@@ -470,6 +472,40 @@ class Gate(unittest.TestCase):
             self.agy_gate(f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}"),
             {},
         )
+        # When cwd is absent, workspacePaths[0] supplies the repo working directory.
+        self.assertEqual(
+            self.agy_gate(
+                f"gh pr merge 7 --repo owner/repo --match-head-commit {RERUN}",
+                cwd=None, workspace_paths=[WORK],
+            ),
+            {},
+        )
+
+    def test_antigravity_plugin_root_and_malformed_payloads(self):
+        # PLUGIN_ROOT is used when CLAUDE_PLUGIN_ROOT is unset.
+        env = {k: v for k, v in self.env.items() if k != "CLAUDE_PLUGIN_ROOT"}
+        env["PLUGIN_ROOT"] = "/opt/agy-plugin"
+        denied = self.agy_gate(PINNED, env=env)
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("/opt/agy-plugin/skills/review/references/record-review.sh", denied["reason"])
+        # Malformed Antigravity fields do not crash; non-string cwd/workspacePaths
+        # still allow a normal deny on an unpinned merge, and non-dict args returns {}.
+        p = subprocess.run(
+            [sys.executable, str(GATE)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": "not-a-dict"}}),
+            capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), {})
+        p2 = subprocess.run(
+            [sys.executable, str(GATE)],
+            input=json.dumps({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr merge 7 --repo owner/repo"}},
+                "cwd": 123,
+                "workspacePaths": "/tmp",
+            }),
+            capture_output=True, text=True, env=self.env)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(json.loads(p2.stdout)["decision"], "deny")
 
 
 if __name__ == "__main__":

@@ -475,13 +475,15 @@ class Guard(unittest.TestCase):
                            capture_output=True, text=True, env=self.env)
         self.assertAllowed(r)
 
-    def agy_guard(self, command, env=None, tool="run_command", cwd=None, proc_cwd=None):
+    def agy_guard(self, command, env=None, tool="run_command", cwd=None, proc_cwd=None, workspace_paths=None):
         data = {
             "hookEventName": "PreToolUse",
             "toolCall": {"id": "toolu_01", "name": tool, "args": {"CommandLine": command}},
         }
         if cwd is not None:
             data["cwd"] = str(cwd)
+        if workspace_paths is not None:
+            data["workspacePaths"] = [str(p) for p in workspace_paths]
         p = subprocess.run(
             [sys.executable, str(GUARD)], input=json.dumps(data), capture_output=True,
             text=True, env=env or self.env, cwd=proc_cwd or self.cwd)
@@ -514,12 +516,19 @@ class Guard(unittest.TestCase):
             cwd=self.cwd, proc_cwd=plugin_dir)
         self.assertEqual(denied["decision"], "deny")
         self.assertIn(TERM, denied["reason"])
+        # When cwd is absent, workspacePaths[0] is used instead.
+        denied_ws = self.agy_guard(
+            "gh pr create --repo owner/public --title ok --body-file pr-body.md",
+            cwd=None, proc_cwd=plugin_dir, workspace_paths=[self.cwd])
+        self.assertEqual(denied_ws["decision"], "deny")
+        self.assertIn(TERM, denied_ws["reason"])
 
     def test_antigravity_prefers_gemini_config_and_falls_back_to_claude(self):
         fake_home = self.root / "home"
         claude_dir = fake_home / ".claude"
         claude_dir.mkdir(parents=True)
         (claude_dir / "confidential-terms.txt").write_text("claudeterm\n")
+        (claude_dir / "confidential-detail-repos.txt").write_text("owner/claude-only\n")
         env = {k: v for k, v in self.env.items() if k != "CLAUDE_CONFIG_DIR"}
         env["HOME"] = str(fake_home)
         # Without ~/.gemini/config/confidential-terms.txt, falls back to ~/.claude.
@@ -527,16 +536,81 @@ class Guard(unittest.TestCase):
             'gh pr create --repo owner/public --title "claudeterm"', env=env)
         self.assertEqual(denied["decision"], "deny")
         self.assertIn("claudeterm", denied["reason"])
-        # With ~/.gemini/config/confidential-terms.txt present, uses it instead.
+        # With ~/.gemini/config/confidential-terms.txt present, Antigravity reads
+        # both terms and permitted repos from ~/.gemini/config (not ~/.claude).
         gemini_dir = fake_home / ".gemini" / "config"
         gemini_dir.mkdir(parents=True)
         (gemini_dir / "confidential-terms.txt").write_text("agyterm\n")
+        (gemini_dir / "confidential-detail-repos.txt").write_text("owner/agy-only\n")
         self.assertEqual(
             self.agy_guard('gh pr create --repo owner/public --title "claudeterm"', env=env), {})
-        denied_agy = self.agy_guard(
-            'gh pr create --repo owner/public --title "agyterm"', env=env)
-        self.assertEqual(denied_agy["decision"], "deny")
-        self.assertIn("agyterm", denied_agy["reason"])
+        self.assertEqual(
+            self.agy_guard('gh pr create --repo owner/agy-only --title "agyterm"', env=env), {})
+        denied_claude_repo = self.agy_guard(
+            'gh pr create --repo owner/claude-only --title "agyterm"', env=env)
+        self.assertEqual(denied_claude_repo["decision"], "deny")
+        self.assertIn("agyterm", denied_claude_repo["reason"])
+        # Claude Code payloads ignore ~/.gemini/config and keep using ~/.claude.
+        r_claude = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=json.dumps({
+                "tool_name": "Bash",
+                "tool_input": {"command": 'gh pr create --repo owner/public --title "agyterm"'},
+                "cwd": str(self.cwd),
+            }),
+            capture_output=True, text=True, env=env, cwd=self.cwd)
+        self.assertAllowed(r_claude)
+        r_claude_blocked = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=json.dumps({
+                "tool_name": "Bash",
+                "tool_input": {"command": 'gh pr create --repo owner/public --title "claudeterm"'},
+                "cwd": str(self.cwd),
+            }),
+            capture_output=True, text=True, env=env, cwd=self.cwd)
+        self.assertEqual(r_claude_blocked.returncode, 2, r_claude_blocked.stderr)
+        self.assertIn("BLOCKED", r_claude_blocked.stderr)
+        self.assertIn("claudeterm", r_claude_blocked.stderr)
+
+    def test_malformed_payloads_and_unreadable_terms_fail_open(self):
+        for payload in ["[]", "null", '"hello"', "42"]:
+            r = subprocess.run([sys.executable, str(GUARD)], input=payload,
+                               capture_output=True, text=True, env=self.env)
+            self.assertAllowed(r)
+        # Malformed Antigravity fields do not crash: bad args/CommandLine return {},
+        # and bad cwd/workspacePaths still deny an explicit-repo publish containing TERM.
+        for data in [
+            {"toolCall": {"name": "run_command", "args": "not-a-dict"}},
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": 123}}},
+        ]:
+            p = subprocess.run([sys.executable, str(GUARD)], input=json.dumps(data),
+                               capture_output=True, text=True, env=self.env, cwd=self.cwd)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout), {})
+        p_bad_cwd = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=json.dumps({
+                "toolCall": {"name": "run_command", "args": {"CommandLine": f'gh pr create --repo owner/public --title "{TERM}"'}},
+                "cwd": 123,
+                "workspacePaths": "not-a-list",
+            }),
+            capture_output=True, text=True, env=self.env, cwd=self.cwd)
+        self.assertEqual(p_bad_cwd.returncode, 0, p_bad_cwd.stderr)
+        self.assertEqual(json.loads(p_bad_cwd.stdout)["decision"], "deny")
+        # Invalid UTF-8 in confidential-terms.txt fails open cleanly for both hosts.
+        bad_cfg = self.root / "bad-cfg"
+        bad_cfg.mkdir()
+        (bad_cfg / "confidential-terms.txt").write_bytes(b"\xff\xfe\x00")
+        bad_env = {**self.env, "CLAUDE_CONFIG_DIR": str(bad_cfg)}
+        self.assertEqual(
+            self.agy_guard(f'gh pr create --repo owner/public --title "{TERM}"', env=bad_env), {})
+        r = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=json.dumps({"tool_name": "Bash",
+                              "tool_input": {"command": f'gh pr create --repo owner/public --title "{TERM}"'},
+                              "cwd": str(self.cwd)}),
+            capture_output=True, text=True, env=bad_env, cwd=self.cwd)
+        self.assertAllowed(r)
 
 
 if __name__ == "__main__":

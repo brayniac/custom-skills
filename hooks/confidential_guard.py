@@ -25,7 +25,8 @@ work out counts as reaching an unknown repo, which is not on the list.
 import json, os, re, shlex, subprocess, sys
 
 def resolve_config_dir(is_agy):
-    """Config directory holding confidential-terms.txt and friends."""
+    """Config directory holding confidential-terms.txt,
+    confidential-detail-repos.txt and .repo-visibility-cache."""
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         return os.environ["CLAUDE_CONFIG_DIR"]
     if is_agy:
@@ -484,21 +485,30 @@ def parse_hook_input(data):
     """Return (is_antigravity, command, cwd) for a Claude Code or Antigravity
     PreToolUse payload; command is None when the tool call is not a shell
     command."""
-    if isinstance(data.get("toolCall"), dict):
-        tc = data["toolCall"]
+    if not isinstance(data, dict):
+        return False, None, ""
+    tc = data.get("toolCall")
+    if isinstance(tc, dict):
         if tc.get("name") != "run_command":
-            return True, None, None
-        cmd = (tc.get("args") or {}).get("CommandLine", "")
-        cwd = data.get("cwd") or ""
+            return True, None, ""
+        args = tc.get("args")
+        cmd = args.get("CommandLine", "") if isinstance(args, dict) else ""
+        if not isinstance(cmd, str):
+            cmd = ""
+        cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
         if not cwd:
-            ws = data.get("workspacePaths") or []
-            if ws and isinstance(ws[0], str):
+            ws = data.get("workspacePaths")
+            if isinstance(ws, list) and ws and isinstance(ws[0], str):
                 cwd = ws[0]
         return True, cmd, cwd
     if data.get("tool_name") != "Bash":
         return False, None, ""
-    cmd = (data.get("tool_input") or {}).get("command", "")
-    return False, cmd, data.get("cwd") or ""
+    tool_input = data.get("tool_input")
+    cmd = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+    if not isinstance(cmd, str):
+        cmd = ""
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    return False, cmd, cwd
 
 
 def allow(is_agy):
@@ -509,59 +519,63 @@ def allow(is_agy):
 
 def main():
     global CONFIG_DIR, TERMS, PERMIT, VIS_CACHE
+    is_agy = False
     try:
         data = json.load(sys.stdin)
+        is_agy, cmd, raw_cwd = parse_hook_input(data)
     except Exception:
-        return 0
-    is_agy, cmd, raw_cwd = parse_hook_input(data)
-    if not cmd or not (GH_WORD.search(cmd) or GIT_ANYWHERE.search(cmd)):
         return allow(is_agy)
+    try:
+        if not cmd or not (GH_WORD.search(cmd) or GIT_ANYWHERE.search(cmd)):
+            return allow(is_agy)
 
-    CONFIG_DIR = resolve_config_dir(is_agy)
-    TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
-    PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
-    VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
+        CONFIG_DIR = resolve_config_dir(is_agy)
+        TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
+        PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
+        VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
 
-    terms = load(TERMS)
-    if not terms:
+        terms = load(TERMS)
+        if not terms:
+            return allow(is_agy)
+
+        cwd = os.path.join(os.getcwd(), raw_cwd)
+        publishes, repos, unknown = target_repos(cmd, cwd)
+        if not publishes:
+            return allow(is_agy)
+        permitted = {r.lower() for r in load(PERMIT)}
+        external = sorted(r for r in repos if r not in permitted)
+        if not external and not unknown:
+            return allow(is_agy)
+
+        haystack = cmd
+        for f in body_files(cmd):
+            try:
+                haystack += "\n" + open(os.path.join(cwd, f), errors="replace").read()
+            except Exception:
+                pass
+
+        hits = sorted({t for t in terms if re.search(re.escape(t), haystack, re.I)})
+        if not hits:
+            return allow(is_agy)
+
+        labelled = ", ".join([f"{r} [{visibility(r)}]" for r in external]
+                             + (["an unknown repo"] if unknown else []))
+        msg = (
+            f"BLOCKED: confidential term(s) {', '.join(hits)} in a command that "
+            f"publishes to {labelled}.\n"
+            f"Engagement detail is permitted only in repos we have named. Describe "
+            f"the workload generically instead (e.g. 'a cache workload', 'a storage "
+            f"characterisation run'). Instance types, block sizes, rates and "
+            f"latencies are fine.\n"
+            f"If engagement detail belongs there, add the repo to {PERMIT}."
+        )
+        if is_agy:
+            print(json.dumps({"decision": "deny", "reason": msg}))
+            return 0
+        print(msg, file=sys.stderr)
+        return 2
+    except Exception:
         return allow(is_agy)
-
-    cwd = os.path.join(os.getcwd(), raw_cwd)
-    publishes, repos, unknown = target_repos(cmd, cwd)
-    if not publishes:
-        return allow(is_agy)
-    permitted = {r.lower() for r in load(PERMIT)}
-    external = sorted(r for r in repos if r not in permitted)
-    if not external and not unknown:
-        return allow(is_agy)
-
-    haystack = cmd
-    for f in body_files(cmd):
-        try:
-            haystack += "\n" + open(os.path.join(cwd, f), errors="replace").read()
-        except Exception:
-            pass
-
-    hits = sorted({t for t in terms if re.search(re.escape(t), haystack, re.I)})
-    if not hits:
-        return allow(is_agy)
-
-    labelled = ", ".join([f"{r} [{visibility(r)}]" for r in external]
-                         + (["an unknown repo"] if unknown else []))
-    msg = (
-        f"BLOCKED: confidential term(s) {', '.join(hits)} in a command that "
-        f"publishes to {labelled}.\n"
-        f"Engagement detail is permitted only in repos we have named. Describe "
-        f"the workload generically instead (e.g. 'a cache workload', 'a storage "
-        f"characterisation run'). Instance types, block sizes, rates and "
-        f"latencies are fine.\n"
-        f"If engagement detail belongs there, add the repo to {PERMIT}."
-    )
-    if is_agy:
-        print(json.dumps({"decision": "deny", "reason": msg}))
-        return 0
-    print(msg, file=sys.stderr)
-    return 2
 
 
 sys.exit(main())

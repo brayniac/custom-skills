@@ -42,7 +42,9 @@ tests on every pull request and every push to `main`, as the jobs `check`
 tests). `claude plugin validate` needs Claude Code, `agy plugin validate` needs
 Antigravity and `pi/test_extension.py` needs pi; the runners have none of them,
 so run them locally when a manifest, `hooks.json` or the pi extension changes.
-The validator's "No version specified" warning is expected: see Invariants.
+`claude plugin validate`'s "No version specified" warning and `agy plugin
+validate`'s `no version` and `hooks/hooks.json: never loaded` warnings are
+expected (see Invariants; `hooks/hooks.json` is for Claude Code).
 
 `claude plugin validate` does not look inside skills. It passed a copy of this
 repository with a skill whose frontmatter was not valid YAML, a skill whose

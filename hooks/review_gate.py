@@ -516,21 +516,30 @@ def parse_hook_input(data):
     """Return (is_antigravity, command, cwd) for a Claude Code or Antigravity
     PreToolUse payload; command is None when the tool call is not a shell
     command."""
-    if isinstance(data.get("toolCall"), dict):
-        tc = data["toolCall"]
+    if not isinstance(data, dict):
+        return False, None, None
+    tc = data.get("toolCall")
+    if isinstance(tc, dict):
         if tc.get("name") != "run_command":
             return True, None, None
-        cmd = (tc.get("args") or {}).get("CommandLine", "")
-        cwd = data.get("cwd") or None
+        args = tc.get("args")
+        cmd = args.get("CommandLine", "") if isinstance(args, dict) else ""
+        if not isinstance(cmd, str):
+            cmd = ""
+        cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
         if not cwd:
-            ws = data.get("workspacePaths") or []
-            if ws and isinstance(ws[0], str):
+            ws = data.get("workspacePaths")
+            if isinstance(ws, list) and ws and isinstance(ws[0], str) and ws[0]:
                 cwd = ws[0]
         return True, cmd, cwd
     if data.get("tool_name") != "Bash":
         return False, None, None
-    cmd = (data.get("tool_input") or {}).get("command", "")
-    return False, cmd, data.get("cwd") or None
+    tool_input = data.get("tool_input")
+    cmd = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+    if not isinstance(cmd, str):
+        cmd = ""
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
+    return False, cmd, cwd
 
 
 def main():
