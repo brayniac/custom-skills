@@ -39,12 +39,15 @@ class Guard(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def profile_dir(self, name, terms=(), permit=()):
+    def profile_dir(self, name, terms=(), permit=(), false_positives=()):
         d = self.root / name
         d.mkdir(parents=True)
         (d / "confidential-terms.txt").write_text(
             "# engagement terms\n" + "".join(f"{t}\n" for t in terms))
         (d / "confidential-detail-repos.txt").write_text("".join(f"{r}\n" for r in permit))
+        if false_positives:
+            (d / "confidential-false-positives.txt").write_text(
+                "".join(f"{t}\n" for t in false_positives))
         return d
 
     def guard(self, command, env=None, tool="Bash", cwd=None):
@@ -97,6 +100,133 @@ class Guard(unittest.TestCase):
 
     def test_generic_text_is_allowed(self):
         self.assertAllowed(self.guard('gh pr create --repo owner/public --title "a cache workload"'))
+
+    def test_a_short_term_matches_whole_words_only(self):
+        # INFRA-215: the term `iop` must not block a command that says IOPS.
+        profile = self.profile_dir("short", terms=["iop"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "measure IOPS on the array"',
+            env=env))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "the iop trace"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("iop", r.stderr)
+
+    def test_a_short_term_matches_next_to_punctuation(self):
+        profile = self.profile_dir("edge", terms=["iop"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "logs: iop-trace run"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_long_term_still_matches_inside_an_identifier(self):
+        self.assertBlocked(self.guard(
+            f'gh pr create --repo owner/public --title "{TERM}cache results"'))
+
+    def test_word_prefix_forces_whole_word(self):
+        profile = self.profile_dir("word", terms=[f"word:{TERM}"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            f'gh pr create --repo owner/public --title "{TERM}cache results"', env=env))
+        r = self.guard(
+            f'gh pr create --repo owner/public --title "{TERM} results"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(TERM, r.stderr)
+
+    def test_substring_prefix_forces_substring(self):
+        profile = self.profile_dir("sub", terms=["substring:iop"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "IOPS numbers"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("iop", r.stderr)
+
+    def test_a_false_positive_entry_never_counts_as_a_match(self):
+        profile = self.profile_dir(
+            "fp", terms=["substring:iop"], false_positives=["iops"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "40k IOPS sustained"', env=env))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "an iop profile"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_false_positive_cannot_hide_a_term_it_overlaps(self):
+        # The carve-out suppresses only hits wholly inside an FP span: an
+        # entry that cuts through or contains a term must not disable it.
+        profile = self.profile_dir(
+            "fpov", terms=["datomic"], false_positives=["substring:tom"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "datomic import"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_false_positive_containing_the_term_still_blocks_it(self):
+        profile = self.profile_dir(
+            "fpcon", terms=["word:datomics"], false_positives=["substring:the datom"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "see the datomics run"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_term_hit_inside_an_fp_span_is_ignored_but_one_outside_blocks(self):
+        profile = self.profile_dir(
+            "fpout", terms=["substring:iop"], false_positives=["iops"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "IOPS and an iop file"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_a_contained_hit_does_not_hide_an_overlapping_later_one(self):
+        # finditer's stride would skip the aa at 2-4 after discarding 1-3.
+        profile = self.profile_dir(
+            "fpstride", terms=["substring:aa"], false_positives=["substring:baa"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "baaa"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_word_boundaries_are_ascii_alnum_only(self):
+        # Underscore and non-ASCII letters do not bound a word; digits do.
+        profile = self.profile_dir("alnum", terms=["iop"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "an iop_trace capture"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "the iop2 series"', env=env))
+
+    def test_a_term_with_regex_metacharacters_matches_literally(self):
+        profile = self.profile_dir("meta", terms=["substring:a.b"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "axb is fine"', env=env))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "the a.b case"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_the_word_default_boundary_sits_at_five_characters(self):
+        # Pins WORD_DEFAULT_MAX: a 5-char bare term is a word, 6-char a substring.
+        profile = self.profile_dir("thresh", terms=["abcde", "abcdef"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "abcdex run"', env=env))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "abcdefx run"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_the_acceptance_pair(self):
+        # INFRA-215 acceptance: IOPS passes with the term `iop`; datomic blocks.
+        profile = self.profile_dir("accept", terms=["iop", "datomic"])
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(profile))
+        self.assertAllowed(self.guard(
+            'gh pr create --repo owner/public --title "sustained IOPS during the run"',
+            env=env))
+        r = self.guard(
+            'gh pr create --repo owner/public --title "datomic import timings"', env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("datomic", r.stderr)
 
     def test_commit_reaching_any_unlisted_remote_is_blocked(self):
         git = ["git", "-C", str(self.cwd)]
