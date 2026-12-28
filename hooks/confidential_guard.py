@@ -12,11 +12,22 @@ on commands that publish (gh issue/pr create|edit|comment|review|merge|close|reo
 git commit, git push). Scans the command text, including heredoc bodies, and any
 --body-file / -F referenced file.
 
-Reads confidential-terms.txt and confidential-detail-repos.txt from the
-profile's config directory ($CLAUDE_CONFIG_DIR, else for Antigravity
-~/.gemini/config when confidential-terms.txt is there, else ~/.claude): one
-entry per line, `#` starts a comment. With no terms file, or an empty one, it
-allows everything.
+Reads confidential-terms.txt, confidential-detail-repos.txt and
+confidential-false-positives.txt from the profile's config directory
+($CLAUDE_CONFIG_DIR, else for Antigravity ~/.gemini/config when
+confidential-terms.txt is there, else ~/.claude): one entry per line, `#`
+starts a comment. With no terms file, or an empty one, it allows everything.
+
+A term matches case-insensitively. A bare term of five characters or fewer
+matches whole words only (short terms sit inside common words: `iop` is in
+IOPS); a longer bare term matches as a substring, so a client name still hits
+inside an identifier. `word:TERM` and `substring:TERM` pick the mode
+explicitly, and word edges are ASCII letters and digits only (`iop` matches in
+`iop_trace` but not in `IOPS` or `iop2`). False-positive entries use the same
+syntax and name text that must never count as a match: terms are matched on
+the original text, and a hit is discarded only when it lies wholly inside a
+span a false-positive entry matches, so a carve-out can never hide a term it
+merely overlaps.
 
 Fails open on internal errors: a bug here must not wedge normal work. It only
 blocks on a positive term match. A publishing command whose repo it cannot
@@ -40,6 +51,7 @@ def resolve_config_dir(is_agy):
 CONFIG_DIR = resolve_config_dir(False)
 TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
 PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
+FALSE_POSITIVES = os.path.join(CONFIG_DIR, "confidential-false-positives.txt")
 VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
 
 def load(path):
@@ -51,6 +63,81 @@ def load(path):
         if line:
             out.append(line)
     return out
+
+
+# A bare term this short matches whole words only; a longer one, as a
+# substring.
+WORD_DEFAULT_MAX = 5
+
+
+def entry_pattern(entry):
+    """(text, compiled pattern) for a terms-file or false-positives entry;
+    (None, None) for an entry with no text.
+
+    `word:TERM` matches TERM only as a whole word, `substring:TERM` anywhere.
+    A bare TERM of WORD_DEFAULT_MAX characters or fewer matches as a whole
+    word, a longer one as a substring. Always case-insensitive. Whole-word
+    edges use lookarounds, not \\b, so a term that starts or ends in a
+    non-word character (`.net`) still matches next to one. Only ASCII
+    letters and digits bound a word: `iop` matches in `iop_trace` and
+    `iop-trace` but not in `IOPS` or `iop2`. On upgrade, audit terms of
+    WORD_DEFAULT_MAX characters or fewer: they matched as substrings
+    before, so a short stem that must keep matching inside identifiers
+    (`acme` in `acmecorp`) now needs an explicit `substring:` prefix.
+    """
+    lower = entry.lower()
+    mode = None
+    if lower.startswith("word:"):
+        mode, entry = "word", entry[len("word:"):].strip()
+    elif lower.startswith("substring:"):
+        mode, entry = "substring", entry[len("substring:"):].strip()
+    if not entry:
+        return None, None
+    if mode is None:
+        mode = "word" if len(entry) <= WORD_DEFAULT_MAX else "substring"
+    pat = re.escape(entry)
+    if mode == "word":
+        # Letters and digits bound a word; underscore and non-ASCII do not,
+        # so `iop` still matches in `iop_trace` and `iopé`. A digit does:
+        # `iop` does not match in `iop2` (use `substring:` if that matters).
+        if re.match(r"[0-9A-Za-z]", entry):
+            pat = r"(?<![0-9A-Za-z])" + pat
+        if re.search(r"[0-9A-Za-z]\Z", entry):
+            pat = pat + r"(?![0-9A-Za-z])"
+    return entry, re.compile(pat, re.I)
+
+
+def false_positive_spans(text, entries):
+    """The spans the false-positive entries match in text.
+
+    A term hit is discarded only when its whole span lies inside one of
+    these spans: an entry carves out exactly the text it names, and can
+    never hide a term it merely overlaps or cuts through. Terms are always
+    matched against the original text, never a rewritten one.
+    """
+    spans = []
+    for entry in entries:
+        _, pat = entry_pattern(entry)
+        if pat:
+            spans.extend(m.span() for m in pat.finditer(text))
+    return spans
+
+
+def hit_outside(pat, text, fp_spans):
+    """Whether pat matches text anywhere outside every false-positive span.
+
+    Steps one character past a contained hit instead of past its end, so a
+    self-overlapping term's next occurrence is not skipped (term `aa`,
+    false positive `baa`, text `baaa`: the hit at 2-4 must still count).
+    """
+    pos = 0
+    while True:
+        m = pat.search(text, pos)
+        if not m:
+            return False
+        if not any(s <= m.start() and m.end() <= e for s, e in fp_spans):
+            return True
+        pos = m.start() + 1
 
 
 # Which repos a command reaches, in two layers.
@@ -518,7 +605,7 @@ def allow(is_agy):
 
 
 def main():
-    global CONFIG_DIR, TERMS, PERMIT, VIS_CACHE
+    global CONFIG_DIR, TERMS, PERMIT, FALSE_POSITIVES, VIS_CACHE
     is_agy = False
     try:
         data = json.load(sys.stdin)
@@ -532,6 +619,7 @@ def main():
         CONFIG_DIR = resolve_config_dir(is_agy)
         TERMS = os.path.join(CONFIG_DIR, "confidential-terms.txt")
         PERMIT = os.path.join(CONFIG_DIR, "confidential-detail-repos.txt")
+        FALSE_POSITIVES = os.path.join(CONFIG_DIR, "confidential-false-positives.txt")
         VIS_CACHE = os.path.join(CONFIG_DIR, ".repo-visibility-cache")
 
         terms = load(TERMS)
@@ -554,7 +642,10 @@ def main():
             except Exception:
                 pass
 
-        hits = sorted({t for t in terms if re.search(re.escape(t), haystack, re.I)})
+        fp_spans = false_positive_spans(haystack, load(FALSE_POSITIVES))
+        patterns = [entry_pattern(t) for t in terms]
+        hits = sorted({text for text, pat in patterns
+                       if pat and hit_outside(pat, haystack, fp_spans)})
         if not hits:
             return allow(is_agy)
 

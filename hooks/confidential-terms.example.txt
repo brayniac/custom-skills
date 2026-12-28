@@ -1,0 +1,26 @@
+# Example confidential-terms.txt for confidential_guard.py.
+#
+# The real files are per-machine state in the profile's config directory
+# ($CLAUDE_CONFIG_DIR, else ~/.claude; ~/.gemini/config for Antigravity):
+#   confidential-terms.txt            terms that block publishing commands
+#   confidential-detail-repos.txt     repos where engagement detail is allowed
+#   confidential-false-positives.txt  text that must never count as a match
+# They hold engagement terms, so they are not committed anywhere public.
+#
+# One entry per line; `#` starts a comment. Matching is case-insensitive.
+# A bare term of five characters or fewer matches whole words only; a longer
+# bare term matches as a substring. `word:` and `substring:` pick the mode
+# explicitly. Word edges are ASCII letters and digits only: `iop` matches in
+# `iop_trace` and `iop-trace` but not in `IOPS` or `iop2`. The
+# false-positives file uses the same syntax; a term hit is ignored only when
+# it lies wholly inside text an entry there matches, so a carve-out can
+# never hide a term it merely overlaps.
+#
+# Upgrading from substring-only matching: audit entries of five characters
+# or fewer — a short stem that must keep matching inside identifiers
+# (`acme` in `acmecorp`) now needs an explicit `substring:` prefix.
+
+iop                   # short: whole word only, does not match IOPS or iop2
+examplecorp           # long: substring, also matches examplecorpcache
+word:generalname      # whole word even though it is long
+substring:xyz         # substring even though it is short
