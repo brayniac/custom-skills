@@ -261,10 +261,10 @@ GIT_PLAIN_OPTS = {"-C", "--no-pager", "-P", "-p", "--paginate",
 # a directory the walk resolved, with only GIT_PLAIN_OPTS, no `--output` and
 # no output redirection, no entry can run a program named on its command
 # line, write a commit or message into the directory's history, or change
-# which repository a later push reaches. Absent for those reasons: rebase, bisect,
-# grep, fetch and init (they can run a program), merge, pull, cherry-pick,
-# revert and stash (they write history), and remote, config and apply (they
-# can rewrite a remote).
+# which repository a later push reaches. Absent for those reasons: rebase,
+# bisect, grep, fetch and init (they can run a program), merge, pull,
+# cherry-pick, revert and stash (they write history), and remote, config and
+# apply (they can rewrite a remote).
 GIT_NO_PUBLISH = {
     "add", "blame", "branch", "cat-file", "checkout", "clean",
     "describe", "diff", "log", "ls-files", "ls-tree", "mv", "reflog",
@@ -291,9 +291,13 @@ PUSH_SHORT_FLAGS = set("dnfuqv46")
 # Output redirections; one to anything but /dev/null or a descriptor can
 # write a repository's config or hooks before a later command runs.
 REDIRECTS = {">", ">>", ">|", "&>", ">&"}
-PLAIN_URL = re.compile(r"^[A-Za-z0-9@:/._~+-]+$")
-URL_HOST = re.compile(
-    r"^(?:[a-z+]+://(?:[^@/]+@)?([^/:]+)(?::\d*)?/|[^@/\s]+@([^:/\s]+):)", re.I)
+# The URL forms a resolved push may name, all on github.com: https with an
+# optional token-free user, ssh as git (port 22 only), and scp-style git@.
+# Any other form (another host, a transport or remote helper, a user with
+# `:`, a `?` or `#`) can reach a host other than the one it seems to name.
+GITHUB_PUSH_URL = re.compile(
+    r"^(?:https://(?:[\w.-]+@)?github\.com/|ssh://git@github\.com(?::22)?/"
+    r"|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I)
 URL_REPO = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
     re.I)
@@ -434,16 +438,11 @@ def repo_from_url(value):
 
 
 def push_url_repo(value):
-    """The repo a push URL names when it is a GitHub URL, as the repos on
-    the permit list are; None for any other host, for a file: URL, which
-    names a path even when it reads as `file://host/owner/repo`, and for a
-    URL with any character outside PLAIN_URL (`?`, `#`, `%`, `\\`), which
-    curl can read as ending the host before the `@` URL_HOST reads past."""
-    m = URL_HOST.match(value)
-    if not PLAIN_URL.match(value) or not m \
-            or (m.group(1) or m.group(2)).lower() != "github.com":
-        return None
-    return repo_from_url(value)
+    """The `owner/repo` a push URL names when it has one of the
+    GITHUB_PUSH_URL forms, as the repos on the permit list are on GitHub;
+    None for any other URL."""
+    m = GITHUB_PUSH_URL.match(value)
+    return m.group(1).lower() if m else None
 
 
 def repo_from_flag(value):
@@ -568,7 +567,7 @@ def push_destination(args, d):
     positional is a remote configured in d, and push_remotes(d) can read
     every remote and default; or when the destination is a URL
     push_url_repo reads. A destination it cannot read
-    (`"$URL"`, a path, `host:owner/repo`, a host other than github.com),
+    (`"$URL"`, a path, `host:owner/repo`, any URL not in GITHUB_PUSH_URL),
     --repo, --recurse-submodules other than no or check, or an unlisted
     option leaves the push unresolved.
     """

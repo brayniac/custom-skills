@@ -121,17 +121,18 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   neither run a program, write history nor change which repository a later
   push reaches; no command has an output redirection; every `git` and `gh`
   word is one of those commands; and no publish ran after a `cd`. A push is
-  resolved when it names a github.com URL with no `?`, `#`, `%` or `\`, or
-  names no destination or one of its directory's remotes where every remote
-  URL is such a URL, every default push remote is one of those remotes and
-  there are no submodules. Anything else keeps the session cwd's remotes
-  checked, or counts as an unknown repo: a `--git-dir`, a `-c`, a variable
-  assignment, `--repo`, a path or `"$URL"` destination, a substitution,
-  `sh -c`, or another command on the line (`| tail`, `&& echo`, the word git
-  in a message or a path such as `~/git/x`). It does not cover `--file`,
-  `--body "$(cat f)"`, `gh api`, `gh release create --notes` or `git tag -m`.
-  `python3 hooks/test_confidential_guard.py` tests it offline. The pi
-  extension does not run it.
+  resolved when it names a github.com URL of the form `https://github.com/`,
+  `ssh://git@github.com/` or `git@github.com:`, or names no destination or
+  one of its directory's remotes where every remote URL has one of those
+  forms, every default push remote is one of those remotes and there are no
+  submodules. Anything else keeps the session cwd's remotes checked, or
+  counts as an unknown repo: a `--git-dir`, a `-c`, a variable assignment,
+  `--repo`, a path or `"$URL"` destination, a substitution, `sh -c`, or
+  another command on the line (`| tail`, `&& echo`, the word git in a
+  message or a path such as `~/git/x`, or a `.git` suffix). It does not
+  cover `--file`, `--body "$(cat f)"`, `gh api`, `gh release create --notes`
+  or `git tag -m`. `python3 hooks/test_confidential_guard.py` tests it
+  offline. The pi extension does not run it.
 - **No `version` in `plugin.json`.** Without it, an install's version is the
   commit SHA, so `claude plugin update` and auto-update pick up every merge. A
   pinned version would hold every host on the old copy until someone changed
