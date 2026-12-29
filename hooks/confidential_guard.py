@@ -140,7 +140,8 @@ def hit_outside(pat, text, fp_spans):
         pos = m.start() + 1
 
 
-# Which repos a command reaches, in two layers.
+# Which repos a command reaches, in two layers, with a strict form read
+# before both (below).
 #
 # The base is how this hook has always resolved a command: a line with
 # publish text goes to the repo a `gh --repo OWNER/REPO` anywhere in it names,
@@ -515,8 +516,309 @@ def walk(cmd, cwd):
     return repos, gh_explicit, publishes, unknown, others
 
 
-def target_repos(cmd, cwd):
-    """(publishes, repos, unknown) for one Bash command line."""
+# The strict form. One small shape of line is read by its own parser, on the
+# raw command text before any rewriting. It only ever allows, and only for
+# Claude Code, whose Bash tool runs bash or zsh: when it reads the line and
+# every repo it reaches is on the permit list, those repos are the whole
+# answer, so `git -C B commit` and `git -C B push r0 HEAD:x` from a session
+# in repo A are checked against B alone. Otherwise (the line is not in the
+# strict form, or reaches a repo not on the list) the walk and base above
+# decide it. The conditions:
+#
+# - Syntax: commands joined only by an unquoted `&&`. Each word is built
+#   from unquoted characters from STRICT_LITERAL, single-quoted text, and
+#   double-quoted text with no `$`, backtick, backslash or `!`. Any other
+#   character outside quotes rejects the line: a newline, `;`, `|`, a lone
+#   `&`, a redirection, `#`, a brace, a glob, a backslash, a parenthesis or
+#   `~`. So does an unquoted `=` at the start of a word, which zsh expands
+#   to a program's path. A quoted operator is part of a word, so the word
+#   git or gh inside a quoted message does not matter.
+# - Each command is exactly `git -C DIR SUBCOMMAND ARGS...`, with at most
+#   `--no-pager` beside the one -C. DIR is a literal path, resolved with
+#   realpath as git's chdir follows symlinks.
+# - SUBCOMMAND is commit, push or one of STRICT_READ_ONLY, which cannot
+#   publish, run a program named on its command line, write a file outside
+#   the index and object store, or change what a path names. No argument may
+#   start with `--ou`: `--output` writes a file. git 2.47 itself refuses
+#   abbreviations of `--output`.
+# - A commit in DIR reaches every repo DIR's remotes name, and is resolved
+#   only when DIR has a remote and every remote URL has a GITHUB_PUSH_URL
+#   form.
+# - A push is resolved only with options from STRICT_PUSH_FLAGS, when
+#   push_remotes(DIR) can read every remote and default push destination,
+#   and its destination is absent, one of DIR's remotes, or a
+#   GITHUB_PUSH_URL URL (the last only when no url.*.insteadOf or
+#   pushInsteadOf rule could rewrite it). An absent destination needs one
+#   remote or a remote named origin.
+# - DIR's config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG,
+#   and for a push nothing in STRICT_RECURSE_CONFIG.
+# - DIR's hooks and its other config are trusted, as the walk trusts the
+#   session cwd's; so are the session's environment (GIT_SSH_COMMAND,
+#   GIT_SSH, https_proxy) and its ssh config, which the real push reads.
+
+# Characters that stand for themselves outside quotes in bash, and in zsh
+# with its default options except `=` at the start of a word (strict_words
+# rejects that).
+STRICT_LITERAL = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+=,^-")
+STRICT_READ_ONLY = {"add", "status", "log", "diff", "show", "rev-parse"}
+# A `git remote -v` line whose name is plain: `NAME<TAB>URL (fetch|push)`.
+STRICT_REMOTE_LINE = re.compile(
+    r"^([A-Za-z0-9._-]+)\t(\S+) \((?:fetch|push)\)$")
+# Config in DIR that changes how a push reaches its host or reads its URL:
+# a remote helper (remote.<name>.vcs), an ssh or proxy command, or any http
+# setting (a proxy, a resolve override, sslVerify).
+STRICT_TRANSPORT_CONFIG = (
+    r"^(remote\..*\.(vcs|proxy)|core\.(sshcommand|gitproxy)|http\..*)$")
+# Config that makes a push also push submodules, each to its own remote. A
+# push can send a branch that is not checked out, whose .gitmodules the work
+# tree does not show, so a push needs it unset even when the work tree has no
+# .gitmodules.
+STRICT_RECURSE_CONFIG = r"^(push\.recursesubmodules|submodule\.recurse)$"
+# `git push` options that do not change where it goes and run nothing the
+# push would not (`--no-verify` only skips the pre-push hook).
+STRICT_PUSH_FLAGS = {
+    "-u", "--set-upstream", "-f", "--force", "--force-with-lease",
+    "--force-if-includes", "-q", "--quiet", "-v", "--verbose", "-n",
+    "--dry-run", "-d", "--delete", "--no-verify", "--atomic", "--porcelain",
+    "--tags", "--follow-tags",
+}
+# The URL forms a strict push may name, all on github.com: https with an
+# optional user with no colon, ssh as git (port 22 only), and scp-style git@.
+# Any other form (another host, a transport or remote helper, a user with
+# `:`, a `?` or `#`) can reach a host other than the one it seems to name.
+# ASCII only (re.A): case-insensitive Unicode matching would read `gıthub`
+# (dotless i) as github.
+GITHUB_PUSH_URL = re.compile(
+    r"^(?:https://(?:[\w.-]+@)?github\.com/|ssh://git@github\.com(?::22)?/"
+    r"|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I | re.A)
+
+
+def push_url_repo(value):
+    """The `owner/repo` a URL names when it has a GITHUB_PUSH_URL form; None
+    for any other URL."""
+    m = GITHUB_PUSH_URL.match(value)
+    return m.group(1).lower() if m else None
+
+
+def git_out(d, *args):
+    """Output of `git ARGS` in d; None when it cannot be run or exits with a
+    status other than 0 or 1 (`git config` exits 1 for a key that is unset;
+    a higher status is an error, whose empty output must not read as unset).
+    GIT_CONFIG is dropped from the environment: it replaces the file
+    `git config` reads but not the config a push obeys, so with it set these
+    lookups would read set config as unset."""
+    env = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG"}
+    try:
+        p = subprocess.run(["git", *args], cwd=d, capture_output=True,
+                           text=True, timeout=5, env=env)
+    except Exception:
+        return None
+    return p.stdout if p.returncode in (0, 1) else None
+
+
+def git_lines(d, *args):
+    """Output lines of `git ARGS` in d; None when it cannot be run."""
+    out = git_out(d, *args)
+    return None if out is None else out.splitlines()
+
+
+def strict_remotes(d):
+    """(names, repos) of d's remotes when d has at least one, every remote
+    line has the STRICT_REMOTE_LINE shape, every URL of every remote
+    has a GITHUB_PUSH_URL form, and d's config sets nothing in
+    STRICT_TRANSPORT_CONFIG; None otherwise. `git remote -v` prints URLs
+    after insteadOf and pushInsteadOf rewriting, and push URLs too."""
+    lines = git_lines(d, "remote", "-v")
+    transport = git_lines(d, "config", "--get-regexp", STRICT_TRANSPORT_CONFIG)
+    if not lines or transport is None or transport:
+        return None
+    names, repos = set(), set()
+    for line in lines:
+        # A name with a space or tab would shift the URL column.
+        m = STRICT_REMOTE_LINE.match(line)
+        repo = push_url_repo(m.group(2)) if m else None
+        if not repo:
+            return None
+        names.add(m.group(1))
+        repos.add(repo)
+    return names, repos
+
+
+def push_remotes(d):
+    """(names, repos) as strict_remotes(d) gives them, when also every
+    configured default push destination (remote.pushDefault,
+    branch.<name>.remote and .pushRemote) is one of those remotes or `.`, and
+    the work tree has no .gitmodules and d's config sets nothing in
+    STRICT_RECURSE_CONFIG; None otherwise."""
+    found = strict_remotes(d)
+    if found is None:
+        return None
+    # A push from a repository with submodules can push each submodule to
+    # its own remote (push.recurseSubmodules, submodule.recurse).
+    top = git_lines(d, "rev-parse", "--show-toplevel")
+    if not top or os.path.exists(os.path.join(top[0], ".gitmodules")):
+        return None
+    recurse = git_lines(d, "config", "--get-regexp", STRICT_RECURSE_CONFIG)
+    if recurse is None or recurse:
+        return None
+    # -z ends each entry with NUL and puts a newline between key and value,
+    # so a value with a space in it is read whole.
+    defaults = git_out(
+        d, "config", "-z", "--get-regexp",
+        r"^(remote\.pushdefault|branch\..*\.(remote|pushremote))$")
+    if defaults is None:
+        return None
+    for entry in defaults.split("\0"):
+        if not entry:
+            continue
+        value = entry.split("\n", 1)[1] if "\n" in entry else ""
+        if value not in found[0] and value != ".":
+            return None
+    return found
+
+
+def strict_words(cmd):
+    """The commands of cmd as lists of (word, unquoted) when cmd is in the
+    strict form's syntax; None otherwise."""
+    commands, words, word, unquoted, in_word = [], [], [], True, False
+    i, n = 0, len(cmd)
+
+    def end_word():
+        nonlocal word, unquoted, in_word
+        if in_word:
+            words.append(("".join(word), unquoted))
+        word, unquoted, in_word = [], True, False
+
+    while i < n:
+        c = cmd[i]
+        if c in " \t":
+            end_word()
+            i += 1
+        elif c == "&":
+            # `&&` only; in `&&&` the third `&` is a lone one.
+            if cmd[i:i + 2] != "&&":
+                return None
+            end_word()
+            commands.append(words)
+            words = []
+            i += 2
+        elif c == "'":
+            j = cmd.find("'", i + 1)
+            if j < 0:
+                return None
+            word.append(cmd[i + 1:j])
+            unquoted, in_word, i = False, True, j + 1
+        elif c == '"':
+            j = cmd.find('"', i + 1)
+            if j < 0 or any(ch in cmd[i + 1:j] for ch in "$`\\!"):
+                return None
+            word.append(cmd[i + 1:j])
+            unquoted, in_word, i = False, True, j + 1
+        elif c in STRICT_LITERAL:
+            # zsh expands an unquoted word `=name` to the path of name.
+            if c == "=" and not in_word:
+                return None
+            word.append(c)
+            in_word, i = True, i + 1
+        else:
+            return None
+    end_word()
+    # An empty command (`&& x`, `x &&`, `x && && y`) fails strict_publish.
+    commands.append(words)
+    return commands
+
+
+def strict_publish(words, cwd):
+    """(publishes, repos) for one strict command: whether it is a commit or
+    push, and the repos it reaches (none for a read-only one); None when the
+    command is not in the strict form or a repo it can reach cannot be
+    named."""
+    if not words or words[0] != ("git", True):
+        return None
+    i, d, pager = 1, None, False
+    while i < len(words) and words[i][0].startswith("-"):
+        w = words[i][0]
+        # `-C ""` leaves git where it is, as realpath(cwd) does. A path that
+        # is not a directory fails git_lines, so a publish there is not read.
+        if w == "-C" and d is None and i + 1 < len(words):
+            d = os.path.realpath(os.path.join(cwd, words[i + 1][0]))
+            i += 2
+        elif w == "--no-pager" and not pager:
+            pager, i = True, i + 1
+        else:
+            return None
+    if d is None or i >= len(words):
+        return None
+    sub, args = words[i][0], [w for w, _ in words[i + 1:]]
+    if any(a.startswith("--ou") for a in args):
+        return None
+    if sub in STRICT_READ_ONLY:
+        return False, set()
+    if sub == "commit":
+        found = strict_remotes(d)
+        return (True, found[1]) if found else None
+    if sub != "push":
+        return None
+    positional = []
+    for k, a in enumerate(args):
+        if a == "--":
+            positional += args[k + 1:]
+            break
+        if a.startswith("-"):
+            if a not in STRICT_PUSH_FLAGS \
+                    and not a.startswith("--force-with-lease="):
+                return None
+        else:
+            positional.append(a)
+    found = push_remotes(d)
+    if found is None:
+        return None
+    names, repos = found
+    if not positional:
+        # With no destination configured for the branch, git pushes to the
+        # one remote, or else to origin, which a file in .git/remotes or
+        # .git/branches can define where `git remote -v` does not show it.
+        if len(names) > 1 and "origin" not in names:
+            return None
+        return True, repos
+    if positional[0] in names:
+        return True, repos
+    url = push_url_repo(positional[0])
+    rewrites = git_lines(d, "config", "--get-regexp",
+                         r"^url\..*\.(insteadof|pushinsteadof)$")
+    if not url or rewrites is None or rewrites:
+        return None
+    return True, repos | {url}
+
+
+def strict_repos(cmd, cwd):
+    """(publishes, repos) when the raw line cmd is in the strict form and
+    every repo its publishes reach can be named; None otherwise."""
+    commands = strict_words(cmd)
+    if commands is None:
+        return None
+    publishes, repos = 0, set()
+    for words in commands:
+        found = strict_publish(words, cwd)
+        if found is None:
+            return None
+        publishes += found[0]
+        repos |= found[1]
+    return publishes, repos
+
+
+def target_repos(cmd, cwd, permitted, bash=True):
+    """(publishes, repos, unknown) for one Bash command line. bash is false
+    for Antigravity, whose shell may not parse the line as bash does, so the
+    strict form is not read there."""
+    try:
+        strict = strict_repos(cmd, cwd) if bash else None
+    except Exception:
+        # realpath raises on a NUL; the walk and base then decide.
+        strict = None
+    if strict is not None and strict[1] <= permitted:
+        return bool(strict[0]), strict[1], False
     walked, gh_explicit, walk_publishes, walk_unknown, others = walk(cmd, cwd)
     if gh_explicit and not others \
             and not GIT_WORD.search(cmd) \
@@ -627,10 +929,11 @@ def main():
             return allow(is_agy)
 
         cwd = os.path.join(os.getcwd(), raw_cwd)
-        publishes, repos, unknown = target_repos(cmd, cwd)
+        permitted = {r.lower() for r in load(PERMIT)}
+        publishes, repos, unknown = target_repos(
+            cmd, cwd, permitted, not is_agy)
         if not publishes:
             return allow(is_agy)
-        permitted = {r.lower() for r in load(PERMIT)}
         external = sorted(r for r in repos if r not in permitted)
         if not external and not unknown:
             return allow(is_agy)

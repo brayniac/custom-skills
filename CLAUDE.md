@@ -110,11 +110,39 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   profile has its own lists and existing Claude Code lists protect Antigravity
   sessions by default; with no terms file it allows everything. It fails open
   on its own errors.
-  It matches the space-separated forms `--body-file <path>` and `-F <path>`
-  and only the first `--repo <owner/name>`, and it resolves remotes from its
-  own working directory (the project directory), so it does not cover
-  `git -C <dir>`, `cd <dir> && git commit`, `-R` or `--repo=`, `--file`,
-  `--body "$(cat f)"`, `gh api`, `gh release create --notes` or
+  It matches the space-separated forms `--body-file <path>` and `-F <path>`.
+  A publishing line is checked against the session cwd's remotes (or the
+  first `--repo <owner/name>` in it) and every repo a walk of the line finds:
+  the walk follows `cd`, `pushd` and `git -C`, and reads gh's `-R`, `--repo`,
+  `--repo=` and selector URLs. Two shapes of line are checked without the
+  cwd. A line of gh publishes that each name their repo is checked against
+  those repos. In Claude Code, a line in a strict form, read by its own
+  parser from the raw text, is allowed when every repo it reaches is
+  permitted. So `git -C <other repo> commit` and `push` from a session in
+  another repository pass when the other repository is permitted. Any other
+  git line (with a redirection, `;`, a newline, a heredoc, a variable, `cd`,
+  `-c` or a push option not listed) is checked against the session cwd's
+  remotes, or the first `--repo`, and the repos the walk finds. The strict
+  form needs all of:
+  - commands joined only by an unquoted `&&`, with words of plain characters
+    or quoted text with no expansion;
+  - each command `git -C <dir> <subcommand>`, optionally with `--no-pager`,
+    with `commit`, `push`, `add`, `status`, `log`, `diff`, `show` or
+    `rev-parse`, and no argument starting with `--ou`;
+  - for a commit or push, a directory with at least one remote, every remote
+    URL in a `https://[user@]github.com/`, `ssh://git@github.com[:22]/` or
+    `git@github.com:` form, and config setting no ssh command, proxy, remote
+    helper or `http.*` option;
+  - a push taking a few listed options and going to one of the directory's
+    remotes, or to a URL of those forms when no `insteadOf` or
+    `pushInsteadOf` rule is set;
+  - for a push, every configured default push destination one of the
+    remotes or `.`, no `.gitmodules` in the work tree, and no
+    `push.recurseSubmodules` or `submodule.recurse` in any config scope;
+    with no destination, one remote or a remote named `origin`.
+
+  The guard does not cover
+  `--file`, `--body "$(cat f)"`, `gh api`, `gh release create --notes` or
   `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.
