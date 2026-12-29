@@ -540,9 +540,9 @@ def walk(cmd, cwd):
 # its destination is absent, one of DIR's remotes, or a GITHUB_PUSH_URL URL
 # (the last only when no url.*.insteadOf or pushInsteadOf rule could rewrite
 # it). An absent destination needs one remote or a remote named origin. DIR's
-# config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG or
-# STRICT_RECURSE_CONFIG. DIR's hooks and its other config are trusted, as the
-# walk trusts the session cwd's.
+# config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG, and for
+# a push nothing in STRICT_RECURSE_CONFIG. DIR's hooks and its other config
+# are trusted, as the walk trusts the session cwd's.
 #
 # The strict form only ever allows, and only for Claude Code, whose Bash tool
 # runs bash or zsh. When it reads the line and every repo it reaches is on
@@ -567,7 +567,8 @@ STRICT_TRANSPORT_CONFIG = (
     r"^(remote\..*\.(vcs|proxy)|core\.(sshcommand|gitproxy)|http\..*)$")
 # Config that makes a push also push submodules, each to its own remote. A
 # push can send a branch that is not checked out, whose .gitmodules the work
-# tree does not show, so this is read whether or not .gitmodules exists.
+# tree does not show, so a push needs it unset even when the work tree has no
+# .gitmodules.
 STRICT_RECURSE_CONFIG = r"^(push\.recursesubmodules|submodule\.recurse)$"
 # `git push` options that do not change where it goes or what runs.
 STRICT_PUSH_FLAGS = {
