@@ -295,9 +295,11 @@ REDIRECTS = {">", ">>", ">|", "&>", ">&"}
 # optional token-free user, ssh as git (port 22 only), and scp-style git@.
 # Any other form (another host, a transport or remote helper, a user with
 # `:`, a `?` or `#`) can reach a host other than the one it seems to name.
+# ASCII only (re.A): case-insensitive Unicode matching would read `gıthub`
+# (dotless i) as github.
 GITHUB_PUSH_URL = re.compile(
     r"^(?:https://(?:[\w.-]+@)?github\.com/|ssh://git@github\.com(?::22)?/"
-    r"|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I)
+    r"|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$", re.I | re.A)
 URL_REPO = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
     re.I)

@@ -547,6 +547,10 @@ class Guard(unittest.TestCase):
             f"git -C {notes} push 's3::https://github.com/owner/private-notes' {TERM}",
             f"git -C {notes} push 'ext::https://github.com/owner/private-notes' {TERM}",
             f"git -C {notes} push 'http://github.com/owner/private-notes' {TERM}",
+            # Case-insensitive Unicode matching reads these as github.com;
+            # curl sends the first to xn--gthub-n4a.com.
+            f"git -C {notes} push https://g\u0131thub.com/owner/private-notes {TERM}",
+            f"git -C {notes} push https://G\u0130THUB.com/owner/private-notes {TERM}",
             # on-demand pushes each submodule to its own remote.
             f'git -C {notes} push --recurse-submodules=on-demand r0 HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules on-demand r0 HEAD:{TERM}',
