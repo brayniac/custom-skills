@@ -522,7 +522,7 @@ class Guard(unittest.TestCase):
         url = f'git -C {b} push https://github.com/owner/private-notes HEAD:{TERM}'
         self.assertAllowed(self.guard(url, env=dict(env, SLOW_GIT="")))
         for slow, cmd in (
-            ("(remote\\.", p),          # STRICT_TRANSPORT_CONFIG
+            ("sshcommand", p),            # STRICT_TRANSPORT_CONFIG
             ("recursesubmodules", p),     # STRICT_RECURSE_CONFIG
             ("pushinsteadof", url),       # the rewrite rules
         ):
