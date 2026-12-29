@@ -538,9 +538,9 @@ def walk(cmd, cwd):
 #   realpath as git's chdir follows symlinks.
 # - SUBCOMMAND is commit, push or one of STRICT_READ_ONLY, which cannot
 #   publish, run a program named on its command line, write a file outside
-#   the index or change what a path names. No argument may start with `--ou`
-#   (`--output` writes a file; git 2.47 refuses its abbreviations, and the
-#   prefix match keeps them refused on a git that does not).
+#   the index and object store, or change what a path names. No argument may
+#   start with `--ou`: `--output` writes a file. git 2.47 itself refuses
+#   abbreviations of `--output`.
 # - A commit in DIR reaches every repo DIR's remotes name, and is resolved
 #   only when DIR has a remote and every remote URL has a GITHUB_PUSH_URL
 #   form.

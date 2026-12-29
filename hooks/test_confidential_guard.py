@@ -348,8 +348,8 @@ class Guard(unittest.TestCase):
     def test_an_unpermitted_repository_is_kept_beside_a_permitted_one(self):
         # The strict answer is a union, over a line's publishes and over a
         # directory's remotes: an unpermitted repository must stay in it when
-        # a permitted one comes after. The session cwd is permitted, so only
-        # that union can name owner/public.
+        # a permitted one comes after. The session cwd is permitted, so a
+        # union that lost owner/public would allow the line.
         notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         public = self.repo(self.root / "public", "https://github.com/owner/public.git")
         # r0 is unpermitted and r1 permitted; `git remote -v` prints r0 first.
@@ -554,6 +554,33 @@ class Guard(unittest.TestCase):
         ):
             with self.subTest(slow=slow):
                 r = self.guard(cmd, env=dict(env, SLOW_GIT=slow))
+                self.assertBlocked(r)
+                self.assertIn("owner/other", r.stderr)
+
+    def test_a_strict_check_whose_git_fails_keeps_the_cwd_checked(self):
+        # A git wrapper on PATH exits 128 with no output for one lookup, as
+        # git does for config it cannot parse. That is not an unset key, and
+        # the line is decided by the walk and base.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        wrap = self.root / "failbin"
+        wrap.mkdir()
+        (wrap / "git").write_text(
+            '#!/bin/sh\n'
+            'case "$*" in *"$FAIL_GIT"*) [ -n "$FAIL_GIT" ] && exit 128;; esac\n'
+            f'exec {shutil.which("git")} "$@"\n')
+        (wrap / "git").chmod(0o755)
+        env = dict(self.env, PATH=f"{wrap}{os.pathsep}{self.env['PATH']}")
+        p = f'git -C {b} push r0 HEAD:{TERM}'
+        url = f'git -C {b} push https://github.com/owner/private-notes HEAD:{TERM}'
+        self.assertAllowed(self.guard(url, env=dict(env, FAIL_GIT="")))
+        for fail, cmd in (
+            ("sshcommand", p),            # STRICT_TRANSPORT_CONFIG
+            ("recursesubmodules", p),     # STRICT_RECURSE_CONFIG
+            ("pushinsteadof", url),       # the rewrite rules
+        ):
+            with self.subTest(fail=fail):
+                r = self.guard(cmd, env=dict(env, FAIL_GIT=fail))
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
 

@@ -118,19 +118,21 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   cwd. A line of gh publishes that each name their repo is checked against
   those repos. In Claude Code, a line in a strict form, read by its own
   parser from the raw text, is allowed when every repo it reaches is
-  permitted, so `git -C <other repo> commit` and `push` from a session in
-  another repository pass when the other repository is permitted; any other
+  permitted. So `git -C <other repo> commit` and `push` from a session in
+  another repository pass when the other repository is permitted. Any other
   git line (with a redirection, `;`, a newline, a heredoc, a variable, `cd`,
-  `-c` or a push option not listed) keeps the cwd checked. The strict form
-  needs all of:
+  `-c` or a push option not listed) is checked against the session cwd's
+  remotes, or the first `--repo`, and the repos the walk finds. The strict
+  form needs all of:
   - commands joined only by an unquoted `&&`, with words of plain characters
     or quoted text with no expansion;
-  - each command `git -C <dir> <subcommand>` with `commit`, `push`, `add`,
-    `status`, `log`, `diff`, `show` or `rev-parse`, and no argument starting
-    with `--ou`;
-  - every remote URL of the directory in a `https://github.com/`,
-    `ssh://git@github.com/` or `git@github.com:` form, and the directory's
-    config setting no ssh command, proxy, remote helper or `http.*` option;
+  - each command `git -C <dir> <subcommand>`, optionally with `--no-pager`,
+    with `commit`, `push`, `add`, `status`, `log`, `diff`, `show` or
+    `rev-parse`, and no argument starting with `--ou`;
+  - for a commit or push, a directory with at least one remote, every remote
+    URL in a `https://[user@]github.com/`, `ssh://git@github.com[:22]/` or
+    `git@github.com:` form, and config setting no ssh command, proxy, remote
+    helper or `http.*` option;
   - a push taking a few listed options and going to one of the directory's
     remotes, or to a URL of those forms when no `insteadOf` or
     `pushInsteadOf` rule is set;
