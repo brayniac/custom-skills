@@ -260,8 +260,8 @@ GIT_PLAIN_OPTS = {"-C", "--no-pager", "-P", "-p", "--paginate",
 # means the builtin; any other word may be an alias for commit or push. Run in
 # a directory the walk resolved, with only GIT_PLAIN_OPTS, no `--output` and
 # no output redirection, no entry can run a program named on its command
-# line, write a commit or message into the directory's history, or write the
-# repository's config or hooks. Absent for those reasons: rebase, bisect,
+# line, write a commit or message into the directory's history, or change
+# which repository a later push reaches. Absent for those reasons: rebase, bisect,
 # grep, fetch and init (they can run a program), merge, pull, cherry-pick,
 # revert and stash (they write history), and remote, config and apply (they
 # can rewrite a remote).
@@ -291,6 +291,7 @@ PUSH_SHORT_FLAGS = set("dnfuqv46")
 # Output redirections; one to anything but /dev/null or a descriptor can
 # write a repository's config or hooks before a later command runs.
 REDIRECTS = {">", ">>", ">|", "&>", ">&"}
+PLAIN_URL = re.compile(r"^[A-Za-z0-9@:/._~+-]+$")
 URL_HOST = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?([^/:]+)(?::\d*)?/|[^@/\s]+@([^:/\s]+):)", re.I)
 URL_REPO = re.compile(
@@ -434,10 +435,13 @@ def repo_from_url(value):
 
 def push_url_repo(value):
     """The repo a push URL names when it is a GitHub URL, as the repos on
-    the permit list are; None for any other host, and for a file: URL,
-    which names a path even when it reads as `file://host/owner/repo`."""
+    the permit list are; None for any other host, for a file: URL, which
+    names a path even when it reads as `file://host/owner/repo`, and for a
+    URL with any character outside PLAIN_URL (`?`, `#`, `%`, `\\`), which
+    curl can read as ending the host before the `@` URL_HOST reads past."""
     m = URL_HOST.match(value)
-    if not m or (m.group(1) or m.group(2)).lower() != "github.com":
+    if not PLAIN_URL.match(value) or not m \
+            or (m.group(1) or m.group(2)).lower() != "github.com":
         return None
     return repo_from_url(value)
 
