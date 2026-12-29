@@ -110,12 +110,15 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   profile has its own lists and existing Claude Code lists protect Antigravity
   sessions by default; with no terms file it allows everything. It fails open
   on its own errors.
-  It matches the space-separated forms `--body-file <path>` and `-F <path>`
-  and only the first `--repo <owner/name>`, and it resolves remotes from its
-  own working directory (the project directory), so it does not cover
-  `git -C <dir>`, `cd <dir> && git commit`, `-R` or `--repo=`, `--file`,
-  `--body "$(cat f)"`, `gh api`, `gh release create --notes` or
-  `git tag -m`.
+  It matches the space-separated forms `--body-file <path>` and `-F <path>`,
+  and resolves each publish where it runs: a walk follows `cd`, `pushd` and
+  `git -C`, and reads gh's `-R`, `--repo`, `--repo=` and selector URLs. A
+  line whose every publish resolved is checked only against the repos those
+  publishes reach, so `git -C <other repo>` works from any session cwd
+  (CS-2); a publish it cannot place (`--git-dir`, a variable, a substitution,
+  `sh -c`) or one that runs after a `cd` keeps the session cwd's remotes
+  checked, or counts as an unknown repo. It does not cover `--file`,
+  `--body "$(cat f)"`, `gh api`, `gh release create --notes` or `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.
 - **No `version` in `plugin.json`.** Without it, an install's version is the

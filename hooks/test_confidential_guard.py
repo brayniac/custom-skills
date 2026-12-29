@@ -305,6 +305,56 @@ class Guard(unittest.TestCase):
         notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         self.assertAllowed(self.guard(f'git -C {notes} commit -m "{TERM}"', cwd=notes))
 
+    def test_git_dash_c_to_a_permitted_repo_is_allowed_from_any_cwd(self):
+        # CS-2: a lead session in repo A fixing repo B with `git -C B ...`
+        # reaches only B; A's remotes no longer block the command.
+        self.repo(self.cwd, "https://github.com/owner/public.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        self.assertAllowed(self.guard(f'git -C {notes} commit -m "{TERM} fix"'))
+        self.assertAllowed(self.guard(f'git -C {notes} push origin {TERM}'))
+        self.assertAllowed(self.guard(
+            f'git -C {notes} add -A && git -C {notes} commit -m "{TERM} fix"'))
+
+    def test_git_dash_c_to_an_unpermitted_repo_is_blocked_and_named_alone(self):
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        r = self.guard(f'git -C {public} commit -m "{TERM} fix"')
+        self.assertBlocked(r)
+        self.assertIn("owner/public [PUBLIC]", r.stderr)
+        # Only the repo the command reaches is reported, not the session cwd's.
+        self.assertNotIn("owner/other", r.stderr)
+
+    def test_a_publish_that_can_reach_the_cwd_is_still_checked_against_it(self):
+        self.repo(self.cwd, "https://github.com/owner/public.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        # After a cd the publish runs in the cwd when the cd fails, so the
+        # cwd's remotes stay checked.
+        r = self.guard(f'cd {notes} && git push origin {TERM}')
+        self.assertBlocked(r)
+        self.assertIn("owner/public", r.stderr)
+        # A plain `git push` beside a `git -C` publish runs in the cwd.
+        r = self.guard(f'git -C {notes} commit -m ok && git push origin {TERM}')
+        self.assertBlocked(r)
+        self.assertIn("owner/public", r.stderr)
+
+    def test_an_unresolved_publish_beside_git_dash_c_keeps_the_cwd_checked(self):
+        self.repo(self.cwd, "https://github.com/owner/public.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        for cmd in (
+            # A publish the walk does not parse.
+            f'git -C {notes} commit -m "{TERM}" && sh -c "git push"',
+            # A substitution can run anything.
+            f'git -C {notes} commit -m "$(hostname) {TERM}"',
+            # A git word the walk did not account for may be a publish.
+            f'git -C {notes} commit -m "git {TERM}"',
+            # An unlisted subcommand may be an alias for commit or push.
+            f'git -C {notes} ci -q && git -C {notes} push origin {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                r = self.guard(cmd)
+                self.assertBlocked(r)
+                self.assertIn("owner/public", r.stderr)
+
     def test_a_directory_that_cannot_be_resolved_is_an_unknown_repo(self):
         self.repo(self.cwd, "git@github.com:owner/private-notes.git")
         r = self.guard(f'cd "$W" && git commit -m "{TERM}"')

@@ -166,6 +166,17 @@ def hit_outside(pat, text, fp_spans):
 # are then the whole answer, so `gh pr create -R OWNER/REPO` works from any
 # directory. gh's options are read per verb from GH_OPTIONS; a selector URL
 # counts only when every option in the command is in that table.
+#
+# The walk also replaces the base when it accounts for the whole line (CS-2):
+# every simple command is a directory step or a git/gh command it resolved --
+# a publish reaching at least one repo, or a builtin git subcommand that
+# cannot publish -- every `git` and `gh` word in the line belongs to one of
+# those commands, no publish ran after a `cd`, `pushd` or `popd` moved the
+# directory, and the line has no curl/wget/hub/xh and no command substitution
+# other than the `$(cat ...)` forms above. Then the walked repos are the whole
+# answer, so `git -C B commit` from cwd A reaches only B. A publish after the
+# directory moved keeps the base: `cd B; git push` runs in A when the cd fails
+# at run time, where `git -C B push` cannot run anywhere but B.
 
 PUBLISHES = re.compile(
     r"\bgh\s+(issue|pr)\s+(create|edit|comment)\b|\bgit\s+(commit|push)\b")
@@ -231,6 +242,17 @@ GH_OPTIONS = {
 # git global options whose value can be the next word.
 GIT_VALUE_OPTS = {"-C", "-c", "--namespace", "--super-prefix", "--config-env",
                   "--attr-source", "--git-dir", "--work-tree"}
+# Builtin git subcommands that cannot publish. git ignores an alias that
+# shadows a builtin, so one of these words after git's global options always
+# means the builtin; any other word may be an alias for commit or push.
+GIT_NO_PUBLISH = {
+    "add", "apply", "bisect", "blame", "branch", "cat-file", "checkout",
+    "cherry-pick", "clean", "config", "describe", "diff", "fetch", "grep",
+    "init", "log", "ls-files", "ls-tree", "merge", "mv", "pull", "rebase",
+    "reflog", "remote", "reset", "restore", "rev-list", "rev-parse", "revert",
+    "rm", "shortlog", "show", "show-ref", "sparse-checkout", "stash", "status",
+    "switch", "worktree",
+}
 URL_REPO = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
     re.I)
@@ -418,6 +440,16 @@ def gh_publish(args, d):
     return remotes(d) | selectors, False
 
 
+def git_subcommand(args):
+    """The word after git's global options; None when there is none."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in GIT_VALUE_OPTS:
+            i += 1
+        i += 1
+    return args[i] if i < len(args) else None
+
+
 def git_publish(args, d):
     """For a git commit or push, the repos it reaches; None otherwise."""
     i = 0
@@ -441,20 +473,28 @@ def git_publish(args, d):
 
 
 def walk(cmd, cwd):
-    """(repos, gh_explicit, publishes, unknown, others) for one line.
+    """(repos, gh_explicit, publishes, unknown, resolved, others) for one line.
 
     gh_explicit counts gh publishes resolved from their own flag or URL;
     publishes counts every gh and git publish found; unknown is set when a
     publish runs in a directory the walk cannot resolve (`cd "$W"`, `popd`,
     `git --git-dir`, `GIT_DIR=` before git); others counts simple commands
     that are not gh publishes resolved from their own flag or URL (a line
-    that cannot be split counts as one).
+    that cannot be split counts as one). resolved is set when the walk
+    accounted for the whole line: every simple command was a directory step
+    or a git/gh command it resolved (a publish reaching at least one repo,
+    or a builtin git subcommand that cannot publish), every `git` and `gh`
+    word in the line belongs to one of those commands, and no publish ran
+    after a `cd`, `pushd` or `popd` moved the directory (such a publish runs
+    in the session cwd when the cd fails at run time, so the cwd must stay
+    checked).
     """
     try:
         toks = words(cmd)
     except ValueError:
-        return set(), 0, 0, False, 1
+        return set(), 0, 0, False, False, 1
     repos, gh_explicit, publishes, unknown, others = set(), 0, 0, False, 0
+    accounted, moved, git_ok, gh_ok = True, False, 0, 0
     stack, d, i = [], cwd, 0
     while i < len(toks):
         if toks[i] == "(":
@@ -478,9 +518,10 @@ def walk(cmd, cwd):
         if not simple:
             continue
         prog, args = os.path.basename(simple[0]).lower(), simple[1:]
-        explicit_before = gh_explicit
+        explicit_before, ok = gh_explicit, False
         if prog in ("cd", "pushd"):
             # `cd -P DIR`, `cd -- DIR`; a lone `-` is the previous directory.
+            ok = True
             args = [a for a in args if a == "-" or not a.startswith("-")]
             if args and args[0] in ("$PWD", "${PWD}", "."):
                 pass
@@ -489,35 +530,50 @@ def walk(cmd, cwd):
             else:
                 d = chdir(d, args[0] if args else "~")
         elif prog == "popd":
-            d = None
+            d, ok = None, True
         elif d != cwd and any(os.path.basename(a).lower() in ("gh", "git")
                               for a in args):
             # `env -u X git`, `sudo git`, `xargs git` after a cd: the walk does
             # not parse the wrapper, so it cannot say where git runs.
             unknown = True
         elif prog in ("gh", "git"):
+            found = None
             try:
                 if prog == "gh":
                     found = gh_publish(args, d)
                     if found is not None:
                         repos |= found[0]
                         gh_explicit += found[1]
+                        if found[0]:
+                            ok, gh_ok = True, gh_ok + 1
                 else:
                     found = git_publish(args, None if git_env else d)
                     if found is not None:
                         repos |= found
+                        if found:
+                            ok, git_ok = True, git_ok + 1
+                    elif git_subcommand(args) in GIT_NO_PUBLISH:
+                        ok, git_ok = True, git_ok + 1
             except Unknown:
                 found, unknown = True, True
             if found is not None:
                 publishes += 1
+                if d != cwd:
+                    moved = True
+        if not ok:
+            accounted = False
         if gh_explicit == explicit_before:
             others += 1
-    return repos, gh_explicit, publishes, unknown, others
+    resolved = (accounted and not unknown and not moved
+                and git_ok == len(GIT_WORD.findall(cmd))
+                and gh_ok == len(GH_WORD.findall(cmd)))
+    return repos, gh_explicit, publishes, unknown, resolved, others
 
 
 def target_repos(cmd, cwd):
     """(publishes, repos, unknown) for one Bash command line."""
-    walked, gh_explicit, walk_publishes, walk_unknown, others = walk(cmd, cwd)
+    walked, gh_explicit, walk_publishes, walk_unknown, resolved, others = \
+        walk(cmd, cwd)
     if gh_explicit and not others \
             and not GIT_WORD.search(cmd) \
             and not OTHER_PUBLISHERS.search(cmd) \
@@ -530,6 +586,13 @@ def target_repos(cmd, cwd):
         return False, set(), False
     if not loose:
         return True, walked, walk_unknown or not walked
+    if walk_publishes and resolved \
+            and not OTHER_PUBLISHERS.search(cmd) \
+            and not SUBSTITUTION.search(cmd):
+        # Every publish on the line resolved to a directory or repo, and none
+        # ran after the directory moved, so the session cwd's remotes are not
+        # reached: `git -C B commit` from cwd A goes only to B (CS-2).
+        return True, walked, False
     # As before the walk: a publish with no repo named and no remotes in the
     # cwd is an unknown repo, whatever the walk found.
     base = base_repos(cmd, cwd)
