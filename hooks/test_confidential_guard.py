@@ -8,6 +8,7 @@ fake `gh` on PATH answers the visibility lookup.
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -436,9 +437,97 @@ class Guard(unittest.TestCase):
             f'git -C {notes} push --receive-pack r0 ../third HEAD:{TERM}',
             f'git -C {notes} push --exec r0 ../third HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules r0 ../third HEAD:{TERM}',
+            # After `--` every word is positional: ../third is the destination.
+            f'git -C {notes} push -- ../third HEAD:{TERM}',
         ):
             with self.subTest(cmd=cmd):
                 r = self.guard(cmd)
+                self.assertBlocked(r)
+                self.assertIn("owner/other", r.stderr)
+        self.assertAllowed(self.guard(f'git -C {notes} push -- r0 HEAD:{TERM}'))
+
+    def test_a_strict_push_to_an_unpermitted_github_url_is_blocked(self):
+        # The URL is a repo the push reaches, so the line is not permitted
+        # and is decided as on main, which names the cwd and the URL.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        r = self.guard(f'git -C {notes} push https://github.com/owner/public HEAD:{TERM}')
+        self.assertBlocked(r)
+        self.assertIn("owner/public [PUBLIC]", r.stderr)
+        self.assertIn("owner/other [PUBLIC]", r.stderr)
+
+    def test_a_push_with_submodule_recursion_config_keeps_the_cwd_checked(self):
+        # push.recurseSubmodules or submodule.recurse can push each changed
+        # submodule to its own remote, even from a branch whose .gitmodules
+        # the work tree does not have.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        p = f'git -C {b} push r0 HEAD:{TERM}'
+        c = f'git -C {b} commit -m {TERM}'
+        self.assertAllowed(self.guard(p))
+        glob = self.root / "global.gitconfig"
+        for key, value in (("push.recurseSubmodules", "on-demand"),
+                           ("submodule.recurse", "true")):
+            for scope in ("local", "global"):
+                with self.subTest(key=key, scope=scope):
+                    env = dict(self.env, GIT_CONFIG_GLOBAL=str(glob))
+                    target = ["--file", str(glob)] if scope == "global" else []
+                    subprocess.run(["git", "-C", str(b), "config", *target, key, value],
+                                   check=True)
+                    r = self.guard(p, env=env)
+                    self.assertBlocked(r)
+                    self.assertIn("owner/other", r.stderr)
+                    # A commit pushes nothing.
+                    self.assertAllowed(self.guard(c, env=env))
+                    subprocess.run(["git", "-C", str(b), "config", *target, "--unset", key],
+                                   check=True)
+                    self.assertAllowed(self.guard(p, env=env))
+
+    def test_a_bare_push_that_falls_back_to_origin_keeps_the_cwd_checked(self):
+        # With two remotes, none named origin, and no destination configured,
+        # `git push` goes to origin, here defined by a legacy remotes file
+        # that `git remote -v` does not show.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "two", "git@github.com:owner/private-notes.git",
+                      "https://github.com/owner/private-notes")
+        (b / ".git" / "remotes").mkdir()
+        (b / ".git" / "remotes" / "origin").write_text(f"URL: {self.root}/third\n")
+        r = self.guard(f'git -C {b} commit -m {TERM} && git -C {b} push')
+        self.assertBlocked(r)
+        self.assertIn("owner/other", r.stderr)
+        self.assertAllowed(self.guard(f'git -C {b} push r1 HEAD:{TERM}'))
+        # A configured remote named origin, or a single remote, is where git
+        # goes; the remotes file is not read then.
+        subprocess.run(["git", "-C", str(b), "config", "remote.origin.url",
+                        "git@github.com:owner/private-notes.git"], check=True)
+        self.assertAllowed(self.guard(f'git -C {b} push'))
+        one = self.repo(self.root / "one", "git@github.com:owner/private-notes.git")
+        self.assertAllowed(self.guard(f'git -C {one} push'))
+
+    def test_a_strict_check_whose_git_cannot_run_keeps_the_cwd_checked(self):
+        # A git wrapper on PATH hangs past the hook's 5-second timeout for
+        # one lookup; that lookup then has no answer, and the line is decided
+        # as on main.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        wrap = self.root / "slowbin"
+        wrap.mkdir()
+        (wrap / "git").write_text(
+            '#!/bin/sh\n'
+            'case "$*" in *"$SLOW_GIT"*) [ -n "$SLOW_GIT" ] && sleep 8;; esac\n'
+            f'exec {shutil.which("git")} "$@"\n')
+        (wrap / "git").chmod(0o755)
+        env = dict(self.env, PATH=f"{wrap}{os.pathsep}{self.env['PATH']}")
+        p = f'git -C {b} push r0 HEAD:{TERM}'
+        url = f'git -C {b} push https://github.com/owner/private-notes HEAD:{TERM}'
+        self.assertAllowed(self.guard(url, env=dict(env, SLOW_GIT="")))
+        for slow, cmd in (
+            ("(remote\\.", p),          # STRICT_TRANSPORT_CONFIG
+            ("recursesubmodules", p),     # STRICT_RECURSE_CONFIG
+            ("pushinsteadof", url),       # the rewrite rules
+        ):
+            with self.subTest(slow=slow):
+                r = self.guard(cmd, env=dict(env, SLOW_GIT=slow))
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
 
@@ -564,8 +653,11 @@ class Guard(unittest.TestCase):
             f"git -C {notes} push 'http://github.com/owner/private-notes' {TERM}",
             # Case-insensitive Unicode matching reads these as github.com;
             # curl sends the first to xn--gthub-n4a.com.
-            f"git -C {notes} push https://g\u0131thub.com/owner/private-notes {TERM}",
-            f"git -C {notes} push https://G\u0130THUB.com/owner/private-notes {TERM}",
+            # Quoted, so that only the URL check can refuse them.
+            f"git -C {notes} push 'https://g\u0131thub.com/owner/private-notes' {TERM}",
+            f"git -C {notes} push 'https://G\u0130THUB.com/owner/private-notes' {TERM}",
+            # ssh on a port other than 22.
+            f'git -C {notes} push ssh://git@github.com:2222/owner/private-notes {TERM}',
             # on-demand pushes each submodule to its own remote.
             f'git -C {notes} push --recurse-submodules=on-demand r0 HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules on-demand r0 HEAD:{TERM}',
@@ -586,6 +678,7 @@ class Guard(unittest.TestCase):
         for cmd in (
             f'git -C {ssh} push r0 HEAD:{TERM}',
             f'git -C {notes} push https://github.com/owner/private-notes {TERM}',
+            f'git -C {notes} push ssh://git@github.com:22/owner/private-notes {TERM}',
         ):
             with self.subTest(cmd=cmd):
                 self.assertAllowed(self.guard(cmd))
@@ -625,8 +718,10 @@ class Guard(unittest.TestCase):
                 self.assertIn("owner/other", r.stderr)
 
     def test_lines_outside_the_strict_form_are_decided_as_on_main(self):
-        # Each line once got past a walk that tried to account for it. None
-        # is in the strict form, so each is checked against the cwd too.
+        # Each line hides a second command, an output file or a directory
+        # change behind a heredoc, a comment, `$'...'`, a backslash, a brace,
+        # a redirection or a subcommand outside the list. None is in the
+        # strict form, so each is checked against the cwd too.
         self.repo(self.cwd, "https://github.com/owner/other.git")
         b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         third = self.repo(self.root / "third")
@@ -698,6 +793,11 @@ class Guard(unittest.TestCase):
             (c, f'{c} ~/x'),
             (c, f'{c} {{a,b}}'),
             (c, f'{c} (x)'),
+            (c, f'{c} #x'),
+            (c, f'{c} x[ab]'),
+            # zsh expands an unquoted `=name` to the path of name.
+            (c, f'{c} =x'),
+            (c, f'git -C {b} commit -m ={TERM}'),
             (c, f'{c} "unterminated'),
             (c, f"{c} 'unterminated"),
             (c, f'{c} "$HOME"'),
@@ -722,6 +822,8 @@ class Guard(unittest.TestCase):
             (f'git -C {b} status && {c}', f'git -C {b} checkout -q x && {c}'),
             (f'git -C {b} status && {c}', f'git -C {b} restore x && {c}'),
             (f'git -C {b} status && {c}', f'git -C {b} ci && {c}'),
+            (f'git -C {b} status && {c}', f'git -C {b} fetch r0 && {c}'),
+            (f'git -C {b} status && {c}', f'git -C {b} grep x && {c}'),
             # No argument starting with --ou.
             (f'git -C {b} diff --stat && {c}', f'git -C {b} diff --ou=x && {c}'),
             (f'git -C {b} log --oneline && {c}',
@@ -754,6 +856,9 @@ class Guard(unittest.TestCase):
         subprocess.run(git + ["branch.main.pushRemote", "elsewhere"], check=True)
         self.assertBlocked(self.guard(bare_push))
         subprocess.run(git + ["--unset", "branch.main.pushRemote"], check=True)
+        subprocess.run(git + ["branch.main.remote", "elsewhere"], check=True)
+        self.assertBlocked(self.guard(bare_push))
+        subprocess.run(git + ["--unset", "branch.main.remote"], check=True)
         # A remote helper reads the URL its own way.
         for cmd in (p, c):
             with self.subTest(cmd=cmd):
@@ -769,6 +874,11 @@ class Guard(unittest.TestCase):
                        check=True)
         self.assertBlocked(self.guard(url))
         self.assertAllowed(self.guard(p))
+        subprocess.run(git + ["--remove-section", "url./srv/x"], check=True)
+        self.assertAllowed(self.guard(url))
+        subprocess.run(git + ["url./srv/x.insteadOf", "https://example.com/"],
+                       check=True)
+        self.assertBlocked(self.guard(url))
         # A commit needs a remote whose every URL is a GitHub form.
         odd = self.repo(self.root / "odd", "git@github.com:owner/private-notes.git",
                         "/srv/elsewhere.git")

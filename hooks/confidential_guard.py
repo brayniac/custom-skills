@@ -519,35 +519,41 @@ def walk(cmd, cwd):
 # The strict form. One small shape of line is read by its own parser, on the
 # raw command text before any rewriting: commands joined only by an unquoted
 # `&&`, each exactly `git -C DIR SUBCOMMAND ARGS...` (with at most
-# `--no-pager` beside -C). Every word is made of unquoted characters from
-# STRICT_LITERAL, single-quoted text, or double-quoted text with no `$`,
-# backtick, backslash or `!`; any other character outside quotes (a newline,
-# `;`, `|`, a lone `&`, a redirection, `#`, a brace, a glob, a backslash, a
-# parenthesis, `~`) means the line is not in the strict form. A quoted
-# operator is part of a word, so the word git or gh inside a quoted message
-# does not matter. The subcommand is commit, push or one of STRICT_READ_ONLY,
-# which cannot publish, run a program named on its command line, write a file
-# outside the index or change what a path names; no argument may start with
-# `--ou` (`--output`, which git also takes abbreviated). DIR is a literal path,
+# `--no-pager` beside -C). Each word is built from three kinds of text:
+# unquoted characters from STRICT_LITERAL, single-quoted text, and
+# double-quoted text with no `$`, backtick, backslash or `!`. Any other
+# character outside quotes means the line is not in the strict form: a
+# newline, `;`, `|`, a lone `&`, a redirection, `#`, a brace, a glob, a
+# backslash, a parenthesis or `~`. So does an unquoted `=` at the start of a
+# word, which zsh expands to a program's path. A quoted operator is part of a
+# word, so the word git or gh inside a quoted message does not matter. The
+# subcommand is commit, push or one of STRICT_READ_ONLY, which cannot
+# publish, run a program named on its command line, write a file outside the
+# index or change what a path names; no argument may start with `--ou`
+# (`--output`, which git also takes abbreviated). DIR is a literal path,
 # resolved with realpath as git's chdir follows symlinks.
 #
 # A commit in DIR reaches every repo DIR's remotes name, and is resolved only
-# when DIR has a remote and every remote URL has a GITHUB_PUSH_URL form. A push
-# is resolved only with options from STRICT_PUSH_FLAGS, when push_remotes(DIR)
-# can read every remote and default push destination, and its destination is
-# absent, one of DIR's remotes, or a GITHUB_PUSH_URL URL (the last only when no
-# url.*.insteadOf or pushInsteadOf rule could rewrite it). DIR's config may set
-# nothing in STRICT_TRANSPORT_CONFIG. DIR's hooks and its other config are
-# trusted, as the walk trusts the session cwd's.
+# when DIR has a remote and every remote URL has a GITHUB_PUSH_URL form. A
+# push is resolved only with options from STRICT_PUSH_FLAGS, when
+# push_remotes(DIR) can read every remote and default push destination, and
+# its destination is absent, one of DIR's remotes, or a GITHUB_PUSH_URL URL
+# (the last only when no url.*.insteadOf or pushInsteadOf rule could rewrite
+# it). An absent destination needs one remote or a remote named origin. DIR's
+# config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG or
+# STRICT_RECURSE_CONFIG. DIR's hooks and its other config are trusted, as the
+# walk trusts the session cwd's.
 #
 # The strict form only ever allows, and only for Claude Code, whose Bash tool
-# runs bash. When it reads the line and every repo it reaches is on the permit
-# list, those repos are the whole answer, so `git -C B commit` and
+# runs bash or zsh. When it reads the line and every repo it reaches is on
+# the permit list, those repos are the whole answer, so `git -C B commit` and
 # `git -C B push r0 HEAD:x` from a session in repo A are checked against B
 # alone. Otherwise (the line is not in the strict form, or reaches a repo not
 # on the list) the walk and base above decide it.
 
-# Characters that stand for themselves outside quotes in bash.
+# Characters that stand for themselves outside quotes in bash, and in zsh
+# with its default options except `=` at the start of a word (strict_words
+# rejects that).
 STRICT_LITERAL = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+=,^-")
 STRICT_READ_ONLY = {"add", "status", "log", "diff", "show", "rev-parse"}
@@ -559,6 +565,10 @@ STRICT_REMOTE_LINE = re.compile(
 # setting (a proxy, a resolve override, sslVerify).
 STRICT_TRANSPORT_CONFIG = (
     r"^(remote\..*\.(vcs|proxy)|core\.(sshcommand|gitproxy)|http\..*)$")
+# Config that makes a push also push submodules, each to its own remote. A
+# push can send a branch that is not checked out, whose .gitmodules the work
+# tree does not show, so this is read whether or not .gitmodules exists.
+STRICT_RECURSE_CONFIG = r"^(push\.recursesubmodules|submodule\.recurse)$"
 # `git push` options that do not change where it goes or what runs.
 STRICT_PUSH_FLAGS = {
     "-u", "--set-upstream", "-f", "--force", "--force-with-lease",
@@ -567,7 +577,7 @@ STRICT_PUSH_FLAGS = {
     "--tags", "--follow-tags",
 }
 # The URL forms a strict push may name, all on github.com: https with an
-# optional token-free user, ssh as git (port 22 only), and scp-style git@.
+# optional user with no colon, ssh as git (port 22 only), and scp-style git@.
 # Any other form (another host, a transport or remote helper, a user with
 # `:`, a `?` or `#`) can reach a host other than the one it seems to name.
 # ASCII only (re.A): case-insensitive Unicode matching would read `gıthub`
@@ -625,7 +635,8 @@ def push_remotes(d):
     """(names, repos) as strict_remotes(d) gives them, when also every
     configured default push destination (remote.pushDefault,
     branch.<name>.remote and .pushRemote) is one of those remotes or `.`, and
-    the work tree has no .gitmodules; None otherwise."""
+    the work tree has no .gitmodules and d's config sets nothing in
+    STRICT_RECURSE_CONFIG; None otherwise."""
     found = strict_remotes(d)
     if found is None:
         return None
@@ -633,6 +644,9 @@ def push_remotes(d):
     # its own remote (push.recurseSubmodules, submodule.recurse).
     top = git_lines(d, "rev-parse", "--show-toplevel")
     if not top or os.path.exists(os.path.join(top[0], ".gitmodules")):
+        return None
+    recurse = git_lines(d, "config", "--get-regexp", STRICT_RECURSE_CONFIG)
+    if recurse is None or recurse:
         return None
     # -z ends each entry with NUL and puts a newline between key and value,
     # so a value with a space in it is read whole.
@@ -688,6 +702,9 @@ def strict_words(cmd):
             word.append(cmd[i + 1:j])
             unquoted, in_word, i = False, True, j + 1
         elif c in STRICT_LITERAL:
+            # zsh expands an unquoted word `=name` to the path of name.
+            if c == "=" and not in_word:
+                return None
             word.append(c)
             in_word, i = True, i + 1
         else:
@@ -744,7 +761,14 @@ def strict_publish(words, cwd):
     if found is None:
         return None
     names, repos = found
-    if not positional or positional[0] in names:
+    if not positional:
+        # With no destination configured for the branch, git pushes to the
+        # one remote, or else to origin, which a file in .git/remotes or
+        # .git/branches can define where `git remote -v` does not show it.
+        if len(names) > 1 and "origin" not in names:
+            return None
+        return True, repos
+    if positional[0] in names:
         return True, repos
     url = push_url_repo(positional[0])
     rewrites = git_lines(d, "config", "--get-regexp",
