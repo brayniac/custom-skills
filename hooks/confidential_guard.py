@@ -140,7 +140,8 @@ def hit_outside(pat, text, fp_spans):
         pos = m.start() + 1
 
 
-# Which repos a command reaches, in two layers.
+# Which repos a command reaches, in two layers, with a strict form read
+# before both (below).
 #
 # The base is how this hook has always resolved a command: a line with
 # publish text goes to the repo a `gh --repo OWNER/REPO` anywhere in it names,
@@ -645,11 +646,10 @@ def strict_words(cmd):
             end_word()
             i += 1
         elif c == "&":
-            if cmd[i:i + 2] != "&&" or cmd[i + 2:i + 3] == "&":
+            # `&&` only; in `&&&` the third `&` is a lone one.
+            if cmd[i:i + 2] != "&&":
                 return None
             end_word()
-            if not words:
-                return None
             commands.append(words)
             words = []
             i += 2
@@ -671,8 +671,7 @@ def strict_words(cmd):
         else:
             return None
     end_word()
-    if not words:
-        return None
+    # An empty command (`&& x`, `x &&`, `x && && y`) fails strict_publish.
     commands.append(words)
     return commands
 
