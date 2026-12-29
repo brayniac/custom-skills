@@ -116,19 +116,22 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   the walk follows `cd`, `pushd` and `git -C`, and reads gh's `-R`, `--repo`,
   `--repo=` and selector URLs. Two shapes of line are checked without the
   cwd. A line of gh publishes that each name their repo is checked against
-  those repos. A line in a strict form, read by its own parser from the raw
-  text, is allowed when every repo it reaches is permitted: commands joined only by an unquoted `&&`, each
-  `git -C <dir> <subcommand>` with `commit`, `push`, `add`, `status`, `log`,
-  `diff`, `show` or `rev-parse`, words of plain characters or quoted text
-  with no expansion, a push only to one of the directory's remotes or a
-  `https://github.com/`, `ssh://git@github.com/` or `git@github.com:` URL
-  with a few listed options, and every remote URL of the directory in one of
-  those forms. So `git -C <other repo> commit` and `push` from a session in
-  another repository pass when the other repository is permitted. Anything
-  outside that form (a redirection, `;`, a newline, a heredoc, a variable,
-  `cd`, `gh`, `-c`, a push option not listed) keeps the cwd checked. It does
-  not cover `--file`, `--body "$(cat f)"`, `gh api`,
-  `gh release create --notes` or `git tag -m`.
+  those repos. In Claude Code, a line in a strict form, read by its own
+  parser from the raw text, is allowed when every repo it reaches is
+  permitted. The strict form is commands joined only by an unquoted `&&`,
+  each `git -C <dir> <subcommand>` with `commit`, `push`, `add`, `status`,
+  `log`, `diff`, `show` or `rev-parse`, and words of plain characters or
+  quoted text with no expansion. A push in it goes only to one of the
+  directory's remotes or to a `https://github.com/`, `ssh://git@github.com/`
+  or `git@github.com:` URL, with a few listed options. Every remote URL of
+  the directory has one of those forms, and its config sets no ssh command,
+  proxy, remote helper or `http.*` option. So `git -C <other repo> commit`
+  and `push` from a session in another repository pass when the other
+  repository is permitted. Anything outside that form (a redirection, `;`, a
+  newline, a heredoc, a variable, `cd`, `gh`, `-c`, a push option not
+  listed) keeps the cwd checked. It does not cover `--file`,
+  `--body "$(cat f)"`, `gh api`, `gh release create --notes` or
+  `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.
 - **No `version` in `plugin.json`.** Without it, an install's version is the

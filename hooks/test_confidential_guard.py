@@ -774,6 +774,54 @@ class Guard(unittest.TestCase):
                         "/srv/elsewhere.git")
         self.assertBlocked(self.guard(f'git -C {odd} commit -m {TERM}'))
 
+    def test_strict_remote_names_and_transport_config(self):
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        # A remote name with a space or tab: `git remote -v` then shows the
+        # GitHub URL inside the name and the real URL after it.
+        for sep in (" ", "\t"):
+            with self.subTest(sep=repr(sep)):
+                b = self.repo(self.root / f"named{ord(sep)}")
+                subprocess.run(["git", "-C", str(b), "config",
+                                f"remote.x{sep}https://github.com/owner/private-notes.url",
+                                "/srv/elsewhere.git"], check=True)
+                self.assertBlocked(self.guard(f'git -C {b} push x HEAD:{TERM}'))
+                self.assertBlocked(self.guard(f'git -C {b} commit -m {TERM}'))
+        # A default push remote whose value has a space in it.
+        c = self.repo(self.root / "dflt", "git@github.com:owner/private-notes.git")
+        git = ["git", "-C", str(c), "config"]
+        subprocess.run(git + ["remote.x https://github.com/owner/private-notes.url",
+                              "/srv/elsewhere.git"], check=True)
+        line = f'git -C {c} commit -m {TERM} && git -C {c} push'
+        self.assertBlocked(self.guard(line))
+        subprocess.run(git + ["--remove-section",
+                              "remote.x https://github.com/owner/private-notes"], check=True)
+        subprocess.run(git + ["remote.https://github.com/owner/private-notes.url",
+                              "git@github.com:owner/private-notes.git"], check=True)
+        subprocess.run(git + ["remote.pushDefault",
+                              "x https://github.com/owner/private-notes"], check=True)
+        self.assertBlocked(self.guard(line))
+        # Config that changes how a push reaches its host.
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        p = f'git -C {b} push r0 HEAD:{TERM}'
+        self.assertAllowed(self.guard(p))
+        for key in ("core.sshCommand", "core.gitProxy", "http.proxy",
+                    "http.https://github.com/.sslVerify", "remote.r0.proxy"):
+            with self.subTest(key=key):
+                subprocess.run(["git", "-C", str(b), "config", key, "x"], check=True)
+                self.assertBlocked(self.guard(p))
+                subprocess.run(["git", "-C", str(b), "config", "--unset", key],
+                               check=True)
+
+    def test_the_strict_form_is_for_claude_code_and_fails_closed(self):
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        line = f'git -C {b} commit -m {TERM}'
+        self.assertAllowed(self.guard(line))
+        # Antigravity's shell may not parse the line as bash does.
+        self.assertEqual(self.agy_guard(line, cwd=self.cwd).get("decision"), "deny")
+        # realpath raises on a NUL: main's handling decides, not fail-open.
+        self.assertBlocked(self.guard(f"git -C '{b}\0' push r0 {TERM}"))
+
     def test_the_strict_form_never_blocks_a_line_main_allows(self):
         # git follows the symlink, so this commit reaches public. The walk
         # reads notes/link/.. as notes, and from a permitted cwd allows it;

@@ -536,19 +536,29 @@ def walk(cmd, cwd):
 # is resolved only with options from STRICT_PUSH_FLAGS, when push_remotes(DIR)
 # can read every remote and default push destination, and its destination is
 # absent, one of DIR's remotes, or a GITHUB_PUSH_URL URL (the last only when no
-# url.*.insteadOf or pushInsteadOf rule could rewrite it). No remote in DIR may
-# set remote.<name>.vcs (a remote helper reads the URL its own way).
+# url.*.insteadOf or pushInsteadOf rule could rewrite it). DIR's config may set
+# nothing in STRICT_TRANSPORT_CONFIG. DIR's hooks and its other config are
+# trusted, as the walk trusts the session cwd's.
 #
-# The strict form only ever allows. When it reads the line and every repo it
-# reaches is on the permit list, those repos are the whole answer, so
-# `git -C B commit` and `git -C B push r0 HEAD:x` from a session in repo A are
-# checked against B alone. Otherwise, the line is not in the strict form or
-# reaches a repo not on the list, the walk and base above decide it as before.
+# The strict form only ever allows, and only for Claude Code, whose Bash tool
+# runs bash. When it reads the line and every repo it reaches is on the permit
+# list, those repos are the whole answer, so `git -C B commit` and
+# `git -C B push r0 HEAD:x` from a session in repo A are checked against B
+# alone. Otherwise (the line is not in the strict form, or reaches a repo not
+# on the list) the walk and base above decide it.
 
 # Characters that stand for themselves outside quotes in bash.
 STRICT_LITERAL = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+=,^-")
 STRICT_READ_ONLY = {"add", "status", "log", "diff", "show", "rev-parse"}
+# A `git remote -v` line whose name is plain: `NAME<TAB>URL (fetch|push)`.
+STRICT_REMOTE_LINE = re.compile(
+    r"^([A-Za-z0-9._-]+)\t(\S+) \((?:fetch|push)\)$")
+# Config in DIR that changes how a push reaches its host or reads its URL:
+# a remote helper (remote.<name>.vcs), an ssh or proxy command, or any http
+# setting (a proxy, a resolve override, sslVerify).
+STRICT_TRANSPORT_CONFIG = (
+    r"^(remote\..*\.(vcs|proxy)|core\.(sshcommand|gitproxy)|http\..*)$")
 # `git push` options that do not change where it goes or what runs.
 STRICT_PUSH_FLAGS = {
     "-u", "--set-upstream", "-f", "--force", "--force-with-lease",
@@ -574,31 +584,39 @@ def push_url_repo(value):
     return m.group(1).lower() if m else None
 
 
-def git_lines(d, *args):
-    """Output lines of `git ARGS` in d; None when it cannot be run."""
+def git_out(d, *args):
+    """Output of `git ARGS` in d; None when it cannot be run."""
     try:
         return subprocess.run(["git", *args], cwd=d, capture_output=True,
-                              text=True, timeout=5).stdout.splitlines()
+                              text=True, timeout=5).stdout
     except Exception:
         return None
 
 
+def git_lines(d, *args):
+    """Output lines of `git ARGS` in d; None when it cannot be run."""
+    out = git_out(d, *args)
+    return None if out is None else out.splitlines()
+
+
 def strict_remotes(d):
-    """(names, repos) of d's remotes when d has at least one, every URL of
-    every remote has a GITHUB_PUSH_URL form, and no remote sets
-    remote.<name>.vcs; None otherwise. `git remote -v` prints URLs after
-    insteadOf and pushInsteadOf rewriting, and push URLs too."""
+    """(names, repos) of d's remotes when d has at least one, every remote
+    line has the STRICT_REMOTE_LINE shape, every URL of every remote
+    has a GITHUB_PUSH_URL form, and d's config sets nothing in
+    STRICT_TRANSPORT_CONFIG; None otherwise. `git remote -v` prints URLs
+    after insteadOf and pushInsteadOf rewriting, and push URLs too."""
     lines = git_lines(d, "remote", "-v")
-    vcs = git_lines(d, "config", "--get-regexp", r"^remote\..*\.vcs$")
-    if not lines or vcs is None or vcs:
+    transport = git_lines(d, "config", "--get-regexp", STRICT_TRANSPORT_CONFIG)
+    if not lines or transport is None or transport:
         return None
     names, repos = set(), set()
     for line in lines:
-        parts = line.split()
-        repo = push_url_repo(parts[1]) if len(parts) >= 2 else None
+        # A name with a space or tab would shift the URL column.
+        m = STRICT_REMOTE_LINE.match(line)
+        repo = push_url_repo(m.group(2)) if m else None
         if not repo:
             return None
-        names.add(parts[0])
+        names.add(m.group(1))
         repos.add(repo)
     return names, repos
 
@@ -616,13 +634,17 @@ def push_remotes(d):
     top = git_lines(d, "rev-parse", "--show-toplevel")
     if not top or os.path.exists(os.path.join(top[0], ".gitmodules")):
         return None
-    defaults = git_lines(
-        d, "config", "--get-regexp",
+    # -z ends each entry with NUL and puts a newline between key and value,
+    # so a value with a space in it is read whole.
+    defaults = git_out(
+        d, "config", "-z", "--get-regexp",
         r"^(remote\.pushdefault|branch\..*\.(remote|pushremote))$")
     if defaults is None:
         return None
-    for line in defaults:
-        value = line.rsplit(" ", 1)[-1] if " " in line else ""
+    for entry in defaults.split("\0"):
+        if not entry:
+            continue
+        value = entry.split("\n", 1)[1] if "\n" in entry else ""
         if value not in found[0] and value != ".":
             return None
     return found
@@ -748,9 +770,15 @@ def strict_repos(cmd, cwd):
     return publishes, repos
 
 
-def target_repos(cmd, cwd, permitted):
-    """(publishes, repos, unknown) for one Bash command line."""
-    strict = strict_repos(cmd, cwd)
+def target_repos(cmd, cwd, permitted, bash=True):
+    """(publishes, repos, unknown) for one Bash command line. bash is false
+    for Antigravity, whose shell may not parse the line as bash does, so the
+    strict form is not read there."""
+    try:
+        strict = strict_repos(cmd, cwd) if bash else None
+    except Exception:
+        # realpath raises on a NUL; main's handling then decides.
+        strict = None
     if strict is not None and strict[1] <= permitted:
         return bool(strict[0]), strict[1], False
     walked, gh_explicit, walk_publishes, walk_unknown, others = walk(cmd, cwd)
@@ -864,7 +892,8 @@ def main():
 
         cwd = os.path.join(os.getcwd(), raw_cwd)
         permitted = {r.lower() for r in load(PERMIT)}
-        publishes, repos, unknown = target_repos(cmd, cwd, permitted)
+        publishes, repos, unknown = target_repos(
+            cmd, cwd, permitted, not is_agy)
         if not publishes:
             return allow(is_agy)
         external = sorted(r for r in repos if r not in permitted)
