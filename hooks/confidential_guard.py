@@ -686,14 +686,16 @@ def strict_publish(words, cwd):
     i, d, pager = 1, None, False
     while i < len(words) and words[i][0].startswith("-"):
         w = words[i][0]
-        if w == "-C" and d is None and i + 1 < len(words) and words[i + 1][0]:
+        # `-C ""` leaves git where it is, as realpath(cwd) does. A path that
+        # is not a directory fails git_lines, so a publish there is not read.
+        if w == "-C" and d is None and i + 1 < len(words):
             d = os.path.realpath(os.path.join(cwd, words[i + 1][0]))
             i += 2
         elif w == "--no-pager" and not pager:
             pager, i = True, i + 1
         else:
             return None
-    if d is None or not os.path.isdir(d) or i >= len(words):
+    if d is None or i >= len(words):
         return None
     sub, args = words[i][0], [w for w, _ in words[i + 1:]]
     if any(a.startswith("--ou") for a in args):
