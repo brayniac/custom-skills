@@ -517,39 +517,44 @@ def walk(cmd, cwd):
 
 
 # The strict form. One small shape of line is read by its own parser, on the
-# raw command text before any rewriting: commands joined only by an unquoted
-# `&&`, each exactly `git -C DIR SUBCOMMAND ARGS...` (with at most
-# `--no-pager` beside -C). Each word is built from three kinds of text:
-# unquoted characters from STRICT_LITERAL, single-quoted text, and
-# double-quoted text with no `$`, backtick, backslash or `!`. Any other
-# character outside quotes means the line is not in the strict form: a
-# newline, `;`, `|`, a lone `&`, a redirection, `#`, a brace, a glob, a
-# backslash, a parenthesis or `~`. So does an unquoted `=` at the start of a
-# word, which zsh expands to a program's path. A quoted operator is part of a
-# word, so the word git or gh inside a quoted message does not matter. The
-# subcommand is commit, push or one of STRICT_READ_ONLY, which cannot
-# publish, run a program named on its command line, write a file outside the
-# index or change what a path names; no argument may start with `--ou`
-# (`--output`, which git also takes abbreviated). DIR is a literal path,
-# resolved with realpath as git's chdir follows symlinks.
+# raw command text before any rewriting. It only ever allows, and only for
+# Claude Code, whose Bash tool runs bash or zsh: when it reads the line and
+# every repo it reaches is on the permit list, those repos are the whole
+# answer, so `git -C B commit` and `git -C B push r0 HEAD:x` from a session
+# in repo A are checked against B alone. Otherwise (the line is not in the
+# strict form, or reaches a repo not on the list) the walk and base above
+# decide it. The conditions:
 #
-# A commit in DIR reaches every repo DIR's remotes name, and is resolved only
-# when DIR has a remote and every remote URL has a GITHUB_PUSH_URL form. A
-# push is resolved only with options from STRICT_PUSH_FLAGS, when
-# push_remotes(DIR) can read every remote and default push destination, and
-# its destination is absent, one of DIR's remotes, or a GITHUB_PUSH_URL URL
-# (the last only when no url.*.insteadOf or pushInsteadOf rule could rewrite
-# it). An absent destination needs one remote or a remote named origin. DIR's
-# config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG, and for
-# a push nothing in STRICT_RECURSE_CONFIG. DIR's hooks and its other config
-# are trusted, as the walk trusts the session cwd's.
-#
-# The strict form only ever allows, and only for Claude Code, whose Bash tool
-# runs bash or zsh. When it reads the line and every repo it reaches is on
-# the permit list, those repos are the whole answer, so `git -C B commit` and
-# `git -C B push r0 HEAD:x` from a session in repo A are checked against B
-# alone. Otherwise (the line is not in the strict form, or reaches a repo not
-# on the list) the walk and base above decide it.
+# - Syntax: commands joined only by an unquoted `&&`. Each word is built
+#   from unquoted characters from STRICT_LITERAL, single-quoted text, and
+#   double-quoted text with no `$`, backtick, backslash or `!`. Any other
+#   character outside quotes rejects the line: a newline, `;`, `|`, a lone
+#   `&`, a redirection, `#`, a brace, a glob, a backslash, a parenthesis or
+#   `~`. So does an unquoted `=` at the start of a word, which zsh expands
+#   to a program's path. A quoted operator is part of a word, so the word
+#   git or gh inside a quoted message does not matter.
+# - Each command is exactly `git -C DIR SUBCOMMAND ARGS...`, with at most
+#   `--no-pager` beside the one -C. DIR is a literal path, resolved with
+#   realpath as git's chdir follows symlinks.
+# - SUBCOMMAND is commit, push or one of STRICT_READ_ONLY, which cannot
+#   publish, run a program named on its command line, write a file outside
+#   the index or change what a path names. No argument may start with `--ou`
+#   (`--output` writes a file; git 2.47 refuses its abbreviations, and the
+#   prefix match keeps them refused on a git that does not).
+# - A commit in DIR reaches every repo DIR's remotes name, and is resolved
+#   only when DIR has a remote and every remote URL has a GITHUB_PUSH_URL
+#   form.
+# - A push is resolved only with options from STRICT_PUSH_FLAGS, when
+#   push_remotes(DIR) can read every remote and default push destination,
+#   and its destination is absent, one of DIR's remotes, or a
+#   GITHUB_PUSH_URL URL (the last only when no url.*.insteadOf or
+#   pushInsteadOf rule could rewrite it). An absent destination needs one
+#   remote or a remote named origin.
+# - DIR's config, in every scope, may set nothing in STRICT_TRANSPORT_CONFIG,
+#   and for a push nothing in STRICT_RECURSE_CONFIG.
+# - DIR's hooks and its other config are trusted, as the walk trusts the
+#   session cwd's; so are the session's environment (GIT_SSH_COMMAND,
+#   GIT_SSH, https_proxy) and its ssh config, which the real push reads.
 
 # Characters that stand for themselves outside quotes in bash, and in zsh
 # with its default options except `=` at the start of a word (strict_words
@@ -570,7 +575,8 @@ STRICT_TRANSPORT_CONFIG = (
 # tree does not show, so a push needs it unset even when the work tree has no
 # .gitmodules.
 STRICT_RECURSE_CONFIG = r"^(push\.recursesubmodules|submodule\.recurse)$"
-# `git push` options that do not change where it goes or what runs.
+# `git push` options that do not change where it goes and run nothing the
+# push would not (`--no-verify` only skips the pre-push hook).
 STRICT_PUSH_FLAGS = {
     "-u", "--set-upstream", "-f", "--force", "--force-with-lease",
     "--force-if-includes", "-q", "--quiet", "-v", "--verbose", "-n",
@@ -596,12 +602,19 @@ def push_url_repo(value):
 
 
 def git_out(d, *args):
-    """Output of `git ARGS` in d; None when it cannot be run."""
+    """Output of `git ARGS` in d; None when it cannot be run or exits with a
+    status other than 0 or 1 (`git config` exits 1 for a key that is unset;
+    a higher status is an error, whose empty output must not read as unset).
+    GIT_CONFIG is dropped from the environment: it replaces the file
+    `git config` reads but not the config a push obeys, so with it set these
+    lookups would read set config as unset."""
+    env = {k: v for k, v in os.environ.items() if k != "GIT_CONFIG"}
     try:
-        return subprocess.run(["git", *args], cwd=d, capture_output=True,
-                              text=True, timeout=5).stdout
+        p = subprocess.run(["git", *args], cwd=d, capture_output=True,
+                           text=True, timeout=5, env=env)
     except Exception:
         return None
+    return p.stdout if p.returncode in (0, 1) else None
 
 
 def git_lines(d, *args):
@@ -802,7 +815,7 @@ def target_repos(cmd, cwd, permitted, bash=True):
     try:
         strict = strict_repos(cmd, cwd) if bash else None
     except Exception:
-        # realpath raises on a NUL; main's handling then decides.
+        # realpath raises on a NUL; the walk and base then decide.
         strict = None
     if strict is not None and strict[1] <= permitted:
         return bool(strict[0]), strict[1], False

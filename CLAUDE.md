@@ -118,23 +118,28 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   cwd. A line of gh publishes that each name their repo is checked against
   those repos. In Claude Code, a line in a strict form, read by its own
   parser from the raw text, is allowed when every repo it reaches is
-  permitted. The strict form is commands joined only by an unquoted `&&`,
-  each `git -C <dir> <subcommand>` with `commit`, `push`, `add`, `status`,
-  `log`, `diff`, `show` or `rev-parse` and no argument starting with `--ou`,
-  and words of plain characters or quoted text with no expansion. A push in
-  it takes a few listed options and goes to one of the directory's remotes,
-  or to a `https://github.com/`, `ssh://git@github.com/` or `git@github.com:`
-  URL when no `insteadOf` or `pushInsteadOf` rule is set. A push also needs
-  every configured default push destination to be one of the remotes or `.`,
-  no `.gitmodules` in the work tree, and no `push.recurseSubmodules` or
-  `submodule.recurse` in any config scope; with no destination, it needs one
-  remote or a remote named `origin`. The form applies only when every
-  remote URL of the directory has one of those forms and its config sets no
-  ssh command, proxy, remote helper or `http.*` option. So
-  `git -C <other repo> commit` and `push` from a session in another
-  repository pass when the other repository is permitted. Any other git line
-  (with a redirection, `;`, a newline, a heredoc, a variable, `cd`, `-c` or a
-  push option not listed) keeps the cwd checked. The guard does not cover
+  permitted, so `git -C <other repo> commit` and `push` from a session in
+  another repository pass when the other repository is permitted; any other
+  git line (with a redirection, `;`, a newline, a heredoc, a variable, `cd`,
+  `-c` or a push option not listed) keeps the cwd checked. The strict form
+  needs all of:
+  - commands joined only by an unquoted `&&`, with words of plain characters
+    or quoted text with no expansion;
+  - each command `git -C <dir> <subcommand>` with `commit`, `push`, `add`,
+    `status`, `log`, `diff`, `show` or `rev-parse`, and no argument starting
+    with `--ou`;
+  - every remote URL of the directory in a `https://github.com/`,
+    `ssh://git@github.com/` or `git@github.com:` form, and the directory's
+    config setting no ssh command, proxy, remote helper or `http.*` option;
+  - a push taking a few listed options and going to one of the directory's
+    remotes, or to a URL of those forms when no `insteadOf` or
+    `pushInsteadOf` rule is set;
+  - for a push, every configured default push destination one of the
+    remotes or `.`, no `.gitmodules` in the work tree, and no
+    `push.recurseSubmodules` or `submodule.recurse` in any config scope;
+    with no destination, one remote or a remote named `origin`.
+
+  The guard does not cover
   `--file`, `--body "$(cat f)"`, `gh api`, `gh release create --notes` or
   `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi

@@ -345,6 +345,27 @@ class Guard(unittest.TestCase):
                 self.assertBlocked(r)
                 self.assertIn("owner/public [PUBLIC]", r.stderr)
 
+    def test_an_unpermitted_repository_is_kept_beside_a_permitted_one(self):
+        # The strict answer is a union, over a line's publishes and over a
+        # directory's remotes: an unpermitted repository must stay in it when
+        # a permitted one comes after. The session cwd is permitted, so only
+        # that union can name owner/public.
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        public = self.repo(self.root / "public", "https://github.com/owner/public.git")
+        # r0 is unpermitted and r1 permitted; `git remote -v` prints r0 first.
+        both = self.repo(self.root / "both", "https://github.com/owner/public.git",
+                         "git@github.com:owner/private-notes.git")
+        for cmd in (
+            f'git -C {public} commit -m {TERM} && git -C {notes} commit -m ok',
+            f'git -C {public} push r0 HEAD:x && git -C {notes} push r0 HEAD:{TERM}',
+            f'git -C {both} commit -m {TERM}',
+            f'git -C {both} push r0 HEAD:{TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                r = self.guard(cmd, cwd=notes)
+                self.assertBlocked(r)
+                self.assertIn("owner/public", r.stderr)
+
     def test_a_publish_that_can_reach_the_cwd_is_still_checked_against_it(self):
         self.repo(self.cwd, "https://github.com/owner/public.git")
         notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
@@ -391,7 +412,8 @@ class Guard(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertBlocked(self.guard(cmd))
-        # From a permitted cwd, a -c push is checked as on main and allowed.
+        # From a permitted cwd, a -c push is checked by the walk and base
+        # and allowed.
         self.assertAllowed(self.guard(
             f'git -C {notes} -c http.postBuffer=1 push r0 {TERM}', cwd=notes))
 
@@ -448,7 +470,7 @@ class Guard(unittest.TestCase):
 
     def test_a_strict_push_to_an_unpermitted_github_url_is_blocked(self):
         # The URL is a repo the push reaches, so the line is not permitted
-        # and is decided as on main, which names the cwd and the URL.
+        # and is decided by the walk and base, which name the cwd and the URL.
         self.repo(self.cwd, "https://github.com/owner/other.git")
         notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         r = self.guard(f'git -C {notes} push https://github.com/owner/public HEAD:{TERM}')
@@ -497,17 +519,20 @@ class Guard(unittest.TestCase):
         self.assertIn("owner/other", r.stderr)
         self.assertAllowed(self.guard(f'git -C {b} push r1 HEAD:{TERM}'))
         # A configured remote named origin, or a single remote, is where git
-        # goes; the remotes file is not read then.
+        # goes; the remotes file is not read then. The commit carries the
+        # term, so each line is allowed only when the push is resolved.
         subprocess.run(["git", "-C", str(b), "config", "remote.origin.url",
                         "git@github.com:owner/private-notes.git"], check=True)
-        self.assertAllowed(self.guard(f'git -C {b} push'))
+        self.assertAllowed(self.guard(
+            f'git -C {b} commit -m {TERM} && git -C {b} push'))
         one = self.repo(self.root / "one", "git@github.com:owner/private-notes.git")
-        self.assertAllowed(self.guard(f'git -C {one} push'))
+        self.assertAllowed(self.guard(
+            f'git -C {one} commit -m {TERM} && git -C {one} push'))
 
     def test_a_strict_check_whose_git_cannot_run_keeps_the_cwd_checked(self):
         # A git wrapper on PATH hangs past the hook's 5-second timeout for
         # one lookup; that lookup then has no answer, and the line is decided
-        # as on main.
+        # by the walk and base.
         self.repo(self.cwd, "https://github.com/owner/other.git")
         b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         wrap = self.root / "slowbin"
@@ -525,11 +550,25 @@ class Guard(unittest.TestCase):
             ("sshcommand", p),            # STRICT_TRANSPORT_CONFIG
             ("recursesubmodules", p),     # STRICT_RECURSE_CONFIG
             ("pushinsteadof", url),       # the rewrite rules
+            ("show-toplevel", p),         # the .gitmodules lookup
         ):
             with self.subTest(slow=slow):
                 r = self.guard(cmd, env=dict(env, SLOW_GIT=slow))
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
+
+    def test_a_push_from_a_bare_repository_keeps_the_cwd_checked(self):
+        # A bare repository has no work tree, so `rev-parse --show-toplevel`
+        # fails and the .gitmodules check cannot run; the push is left to the
+        # walk and base.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        bare = self.root / "bare-repo"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        subprocess.run(["git", "-C", str(bare), "remote", "add", "r0",
+                        "git@github.com:owner/private-notes.git"], check=True)
+        r = self.guard(f'git -C {bare} push r0 HEAD:{TERM}')
+        self.assertBlocked(r)
+        self.assertIn("owner/other", r.stderr)
 
     def test_a_push_from_a_directory_with_an_unreadable_remote_keeps_the_cwd_checked(self):
         self.repo(self.cwd, "https://github.com/owner/other.git")
@@ -717,7 +756,7 @@ class Guard(unittest.TestCase):
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
 
-    def test_lines_outside_the_strict_form_are_decided_as_on_main(self):
+    def test_lines_outside_the_strict_form_are_decided_by_the_walk_and_base(self):
         # Each line hides a second command, an output file or a directory
         # change behind a heredoc, a comment, `$'...'`, a backslash, a brace,
         # a redirection or a subcommand outside the list. None is in the
@@ -922,6 +961,31 @@ class Guard(unittest.TestCase):
                 subprocess.run(["git", "-C", str(b), "config", "--unset", key],
                                check=True)
 
+    def test_the_strict_lookups_do_not_read_git_config_from_the_environment(self):
+        # GIT_CONFIG replaces the file `git config` reads but not the config
+        # a push obeys. If the lookups saw it, GIT_CONFIG=/dev/null would
+        # read every set key below as unset and resolve each line.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        env = dict(self.env, GIT_CONFIG="/dev/null")
+        git = ["git", "-C", str(b), "config"]
+        p = f'git -C {b} push r0 HEAD:{TERM}'
+        url = f'git -C {b} push https://github.com/owner/private-notes HEAD:{TERM}'
+        bare_push = f'git -C {b} commit -m {TERM} && git -C {b} push'
+        for key, value, cmd in (
+            ("branch.main.pushRemote", "elsewhere", bare_push),
+            ("push.recurseSubmodules", "on-demand", p),
+            ("core.sshCommand", "x", p),
+            ("url./srv/x.insteadOf", "https://example.com/", url),
+        ):
+            with self.subTest(key=key):
+                subprocess.run(git + [key, value], check=True)
+                r = self.guard(cmd, env=env)
+                self.assertBlocked(r)
+                self.assertIn("owner/other", r.stderr)
+                subprocess.run(git + ["--unset", key], check=True)
+        self.assertAllowed(self.guard(p, env=env))
+
     def test_the_strict_form_is_for_claude_code_and_fails_closed(self):
         self.repo(self.cwd, "https://github.com/owner/other.git")
         b = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
@@ -929,10 +993,10 @@ class Guard(unittest.TestCase):
         self.assertAllowed(self.guard(line))
         # Antigravity's shell may not parse the line as bash does.
         self.assertEqual(self.agy_guard(line, cwd=self.cwd).get("decision"), "deny")
-        # realpath raises on a NUL: main's handling decides, not fail-open.
+        # realpath raises on a NUL: the walk and base decide, not fail-open.
         self.assertBlocked(self.guard(f"git -C '{b}\0' push r0 {TERM}"))
 
-    def test_the_strict_form_never_blocks_a_line_main_allows(self):
+    def test_the_strict_form_never_blocks_a_line_the_walk_and_base_allow(self):
         # git follows the symlink, so this commit reaches public. The walk
         # reads notes/link/.. as notes, and from a permitted cwd allows it;
         # the strict form reads public and so does not decide the line.
