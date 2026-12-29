@@ -169,14 +169,18 @@ def hit_outside(pat, text, fp_spans):
 #
 # The walk also replaces the base when it accounts for the whole line (CS-2):
 # every simple command is a directory step or a git/gh command it resolved --
-# a publish reaching at least one repo, or a builtin git subcommand that
-# cannot publish -- every `git` and `gh` word in the line belongs to one of
-# those commands, no publish ran after a `cd`, `pushd` or `popd` moved the
-# directory, and the line has no curl/wget/hub/xh and no command substitution
-# other than the `$(cat ...)` forms above. Then the walked repos are the whole
-# answer, so `git -C B commit` from cwd A reaches only B. A publish after the
-# directory moved keeps the base: `cd B; git push` runs in A when the cd fails
-# at run time, where `git -C B push` cannot run anywhere but B.
+# a publish reaching at least one repo that the walk can name in full (see
+# git_publish), or a builtin git subcommand in GIT_NO_PUBLISH run with only
+# GIT_PLAIN_OPTS -- no command has a variable assignment or env option before
+# it and no simple command is a bare assignment, every `git` and `gh` word in
+# the line belongs to one of those commands, no publish ran after a `cd`,
+# `pushd` or `popd` moved the directory, and the line has no curl/wget/hub/xh
+# and no command substitution other than the `$(cat ...)` forms above. Then
+# the walked repos are the whole answer, so `git -C B commit` from cwd A
+# reaches only B. Any other command on the line (`| tail`, `&& echo`) keeps
+# the base. A publish after the directory moved keeps it too: `cd B; git
+# push` runs in A when the cd fails at run time, where `git -C B push` cannot
+# run anywhere but B.
 
 PUBLISHES = re.compile(
     r"\bgh\s+(issue|pr)\s+(create|edit|comment)\b|\bgit\s+(commit|push)\b")
@@ -241,21 +245,45 @@ GH_OPTIONS = {
 
 # git global options whose value can be the next word.
 GIT_VALUE_OPTS = {"-C", "-c", "--namespace", "--super-prefix", "--config-env",
-                  "--attr-source", "--git-dir", "--work-tree"}
+                  "--attr-source", "--git-dir", "--work-tree", "--exec-path"}
+# git global options that leave a command resolvable. Any other (-c and
+# --config-env above all) can point git at another remote, hooks directory,
+# pager or fsmonitor program at run time, so the command is not resolved.
+GIT_PLAIN_OPTS = {"-C", "--no-pager", "-P", "-p", "--paginate",
+                  "--no-optional-locks", "--literal-pathspecs",
+                  "--glob-pathspecs", "--noglob-pathspecs",
+                  "--icase-pathspecs", "--no-replace-objects", "--no-advice"}
 # Builtin git subcommands that cannot publish. git ignores an alias that
 # shadows a builtin, so one of these words after git's global options always
-# means the builtin; any other word may be an alias for commit or push.
-# `remote` and `config` are absent because they can retarget a remote before
-# a push on the same line runs, and `merge` because `merge -m` writes the
-# line's text into history a later push publishes.
+# means the builtin; any other word may be an alias for commit or push. Each
+# entry can neither run a program named on its command line (rebase --exec,
+# bisect run, grep -O, fetch --upload-pack are absent for that) nor write
+# into the directory's history a commit or message that a later push would
+# publish (merge -m, pull, cherry-pick, revert and stash -m are absent for
+# that), and none changes a remote (remote and config are absent).
 GIT_NO_PUBLISH = {
-    "add", "apply", "bisect", "blame", "branch", "cat-file", "checkout",
-    "cherry-pick", "clean", "describe", "diff", "fetch", "grep",
-    "init", "log", "ls-files", "ls-tree", "mv", "pull", "rebase",
-    "reflog", "reset", "restore", "rev-list", "rev-parse", "revert",
-    "rm", "shortlog", "show", "show-ref", "sparse-checkout", "stash", "status",
-    "switch", "worktree",
+    "add", "apply", "blame", "branch", "cat-file", "checkout", "clean",
+    "describe", "diff", "init", "log", "ls-files", "ls-tree", "mv", "reflog",
+    "reset", "restore", "rev-list", "rev-parse", "rm", "shortlog", "show",
+    "show-ref", "sparse-checkout", "status", "switch", "worktree",
 }
+# `git push` options, from git 2.47 builtin/push.c: those that take a value
+# (the next word unless written `--opt=value`), and those that take none or
+# only an `=value`. --repo is absent: it names the destination, which the
+# walk then cannot read, so a push with it is not resolved; so is a push
+# with any option not listed (git also accepts abbreviations of long names).
+PUSH_VALUE_OPTS = {"--push-option", "--receive-pack", "--exec",
+                   "--recurse-submodules"}
+PUSH_FLAGS = {
+    "--all", "--branches", "--mirror", "--delete", "--tags", "--dry-run",
+    "--porcelain", "--force", "--force-with-lease", "--no-force-with-lease",
+    "--force-if-includes", "--no-force-if-includes", "--thin", "--no-thin",
+    "--set-upstream", "--progress", "--no-progress", "--prune", "--no-prune",
+    "--verify", "--no-verify", "--follow-tags", "--no-follow-tags",
+    "--signed", "--no-signed", "--atomic", "--no-atomic", "--quiet",
+    "--verbose", "--ipv4", "--ipv6", "--no-recurse-submodules",
+}
+PUSH_SHORT_FLAGS = set("dnfuqv46")
 URL_REPO = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
     re.I)
@@ -281,6 +309,41 @@ def remotes(d):
         if m:
             repos.add(m.group(1).lower())
     return repos
+
+
+def git_lines(d, *args):
+    """Output lines of `git ARGS` in d; None when it cannot be run."""
+    try:
+        return subprocess.run(["git", *args], cwd=d, capture_output=True,
+                              text=True, timeout=5).stdout.splitlines()
+    except Exception:
+        return None
+
+
+def push_remotes(d):
+    """The names of d's remotes when every URL of every remote names a repo
+    push_url_repo reads, and every configured default push destination
+    (remote.pushDefault, branch.<name>.remote and .pushRemote) is one of
+    them; None otherwise, so a push there is not resolved."""
+    lines = git_lines(d, "remote", "-v")
+    if not lines:
+        return None
+    names = set()
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2 or not push_url_repo(parts[1]):
+            return None
+        names.add(parts[0])
+    defaults = git_lines(
+        d, "config", "--get-regexp",
+        r"^(remote\.pushdefault|branch\..*\.(remote|pushremote))$")
+    if defaults is None:
+        return None
+    for line in defaults:
+        value = line.rsplit(" ", 1)[-1] if " " in line else ""
+        if value not in names and value != ".":
+            return None
+    return names
 
 
 def base_repos(cmd, cwd):
@@ -354,6 +417,12 @@ def repo_from_url(value):
     return m.group(1).lower() if m else None
 
 
+def push_url_repo(value):
+    """The repo a push URL names; None for a file: URL, which names a path
+    even when it reads as `file://host/owner/repo`."""
+    return None if value.lower().startswith("file:") else repo_from_url(value)
+
+
 def repo_from_flag(value):
     """`[HOST/]OWNER/REPO` or a URL, as gh takes them, to `owner/repo`."""
     url = repo_from_url(value)
@@ -363,10 +432,14 @@ def repo_from_flag(value):
     return "/".join(parts[-2:]).lower() if len(parts) >= 2 else None
 
 
-def chdir(d, arg):
+def chdir(d, arg, physical=False):
+    """The directory `cd ARG` (logical, as bash's cd) or `git -C ARG`
+    (physical: git follows each symlink, so `B/link/..` is the link target's
+    parent) reaches from d; None when the walk cannot tell."""
     if d is None or arg is None or arg == "-" or "$" in arg or "`" in arg:
         return None
-    d = os.path.normpath(os.path.join(d, os.path.expanduser(arg)))
+    d = os.path.join(d, os.path.expanduser(arg))
+    d = os.path.realpath(d) if physical else os.path.normpath(d)
     return d if os.path.isdir(d) else None
 
 
@@ -443,40 +516,90 @@ def gh_publish(args, d):
     return remotes(d) | selectors, False
 
 
-def git_subcommand(args):
-    """The word after git's global options; None when there is none."""
-    i = 0
-    while i < len(args) and args[i].startswith("-"):
-        if args[i] in GIT_VALUE_OPTS:
-            i += 1
-        i += 1
-    return args[i] if i < len(args) else None
+def git_globals(args, d):
+    """(index of the subcommand, directory, plain) after git's global options.
 
-
-def git_publish(args, d):
-    """For a git commit or push, the repos it reaches; None otherwise."""
-    i, config = 0, False
+    The directory follows -C (physically, as git does) and is None after
+    --git-dir or --work-tree. plain is false when any option outside
+    GIT_PLAIN_OPTS was given.
+    """
+    i, plain = 0, True
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
         if a.startswith(("--git-dir", "--work-tree")):
             d = None
         if a == "-C" and i + 1 < len(args):
-            d = chdir(d, args[i + 1])
-        if a == "-c" or a.startswith("--config-env"):
-            config = True
+            d = chdir(d, args[i + 1], physical=True)
+        if a not in GIT_PLAIN_OPTS:
+            plain = False
         if a in GIT_VALUE_OPTS:
             i += 1
         i += 1
+    return i, d, plain
+
+
+def push_destination(args, d):
+    """For `git push ARGS` in d, (url repos, resolved).
+
+    resolved is true only when the push names no destination or its first
+    positional is a remote configured in d, and push_remotes(d) can read
+    every remote and default; or when the destination is a URL
+    push_url_repo reads. A destination it cannot read
+    (`"$URL"`, a path, `host:owner/repo`), --repo or an unlisted option
+    leaves the push unresolved.
+    """
+    positional, i, ok = [], 0, True
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            positional += args[i + 1:]
+            break
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name in PUSH_VALUE_OPTS:
+                i += "=" not in a
+            elif name not in PUSH_FLAGS:
+                ok = False
+        elif a.startswith("-") and a != "-":
+            for j in range(1, len(a)):
+                if a[j] == "o":
+                    i += j + 1 == len(a)
+                    break
+                if a[j] not in PUSH_SHORT_FLAGS:
+                    ok = False
+        else:
+            positional.append(a)
+        i += 1
+    urls = {r for r in map(repo_from_url, positional) if r}
+    if not ok:
+        return urls, False
+    names = push_remotes(d)
+    if not positional:
+        return urls, names is not None
+    dest = positional[0]
+    if push_url_repo(dest):
+        return urls, True
+    return urls, names is not None and dest in names
+
+
+def git_publish(args, d):
+    """For a git commit or push, (repos, resolved); None otherwise.
+
+    resolved is true when the walk knows every repo the command can reach:
+    only plain global options, and for a push, a destination
+    push_destination reads.
+    """
+    i, d, plain = git_globals(args, d)
     if i >= len(args) or args[i] not in ("commit", "push"):
         return None
-    # `-c remote.<name>.url=<url>` retargets a push away from the directory's
-    # configured remotes; a commit contacts no remote.
-    if d is None or (config and args[i] == "push"):
+    if d is None:
         raise Unknown(d)
-    repos = remotes(d)
+    repos, resolved = remotes(d), plain
     if args[i] == "push":
-        repos |= {r for r in (repo_from_url(a) for a in args[i + 1:]) if r}
-    return repos
+        urls, dest_ok = push_destination(args[i + 1:], d)
+        repos |= urls
+        resolved = resolved and dest_ok
+    return repos, resolved and bool(repos)
 
 
 def walk(cmd, cwd):
@@ -489,9 +612,11 @@ def walk(cmd, cwd):
     that are not gh publishes resolved from their own flag or URL (a line
     that cannot be split counts as one). resolved is set when the walk
     accounted for the whole line: every simple command was a directory step
-    or a git/gh command it resolved (a publish reaching at least one repo,
-    or a builtin git subcommand that cannot publish), every `git` and `gh`
-    word in the line belongs to one of those commands, and no publish ran
+    or a git/gh command it resolved with no assignment or env option before
+    it (a publish git_publish or gh_publish names every repo of, or a
+    GIT_NO_PUBLISH subcommand with only GIT_PLAIN_OPTS), no simple command
+    was a bare assignment, every `git` and `gh` word in the line belongs to
+    one of those commands, and no publish ran
     after a `cd`, `pushd` or `popd` moved the directory (such a publish runs
     in the session cwd when the cd fails at run time, so the cwd must stay
     checked).
@@ -516,13 +641,20 @@ def walk(cmd, cwd):
         while j < len(toks) and toks[j] not in SEPARATORS | {"(", ")"}:
             j += 1
         simple, i = toks[i:j], j + (j < len(toks) and toks[j] in SEPARATORS)
-        git_env, after_env = False, False
+        git_env, after_env, assigned = False, False, False
         while simple and (simple[0] in PREFIXES or re.match(r"^\w+=", simple[0])
                           or (after_env and simple[0].startswith("-"))):
             git_env = git_env or simple[0].split("=")[0] in GIT_DIR_VARS
+            # An assignment or env option (`HOME=x`, `GIT_CONFIG_COUNT=1`,
+            # `env -C DIR`) can retarget git or gh where the walk cannot see.
+            assigned = assigned or re.match(r"^\w+=", simple[0]) \
+                or (after_env and simple[0].startswith("-"))
             after_env = after_env or simple[0] == "env"
             simple = simple[1:]
         if not simple:
+            if assigned:
+                # `HOME=/x; git push`: the variable may be exported already.
+                accounted = False
             continue
         prog, args = os.path.basename(simple[0]).lower(), simple[1:]
         explicit_before, ok = gh_explicit, False
@@ -556,17 +688,22 @@ def walk(cmd, cwd):
                 else:
                     found = git_publish(args, None if git_env else d)
                     if found is not None:
-                        repos |= found
-                        if found:
+                        repos |= found[0]
+                        if found[1]:
                             ok, git_ok = True, git_ok + 1
-                    elif git_subcommand(args) in GIT_NO_PUBLISH:
-                        ok, git_ok = True, git_ok + 1
+                    else:
+                        i_sub, _, plain = git_globals(args, d)
+                        if plain and i_sub < len(args) \
+                                and args[i_sub] in GIT_NO_PUBLISH:
+                            ok, git_ok = True, git_ok + 1
             except Unknown:
                 found, unknown = True, True
             if found is not None:
                 publishes += 1
                 if d != cwd:
                     moved = True
+            if assigned:
+                ok = False
         if not ok:
             accounted = False
         if gh_explicit == explicit_before:

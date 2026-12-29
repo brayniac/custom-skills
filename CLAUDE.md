@@ -113,13 +113,20 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   It matches the space-separated forms `--body-file <path>` and `-F <path>`,
   and resolves each publish where it runs: a walk follows `cd`, `pushd` and
   `git -C`, and reads gh's `-R`, `--repo`, `--repo=` and selector URLs. A
-  line the walk fully accounts for — every command a directory step, a
-  resolved publish, or a git subcommand that cannot publish — is checked only
-  against the repos those publishes reach, so `git -C <other repo>` works
-  from any session cwd (CS-2); a publish it cannot place (`--git-dir`, `-c`
-  on a push, a variable, a substitution, `sh -c`) or one that runs after a
-  `cd` keeps the session cwd's remotes checked, or counts as an unknown
-  repo. It does not cover `--file`,
+  line the walk fully accounts for is checked only against the repos its
+  publishes reach (CS-2), so `git -C <other repo> commit` and `git -C <other
+  repo> push <remote>` from a session in another repository are checked
+  against the other repository alone. Fully accounted for means every command
+  is a directory step, a resolved publish, or a git subcommand that can
+  neither run a program nor import a commit; every `git` and `gh` word is one
+  of those commands; and no publish ran after a `cd`. A push is resolved when
+  it names a URL that reads as a repo, or names no destination or one of its
+  directory's remotes where every remote URL reads as a repo and every
+  default push remote is one of those remotes. Anything else keeps the session cwd's
+  remotes checked, or counts as an unknown repo: a `--git-dir`, a `-c`, a
+  variable assignment, `--repo`, a path or `"$URL"` destination, a
+  substitution, `sh -c`, or another command on the line (`| tail`, `&& echo`,
+  the word git in a message). It does not cover `--file`,
   `--body "$(cat f)"`, `gh api`, `gh release create --notes` or `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.
