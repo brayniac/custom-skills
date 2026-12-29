@@ -118,15 +118,17 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   repo> push <remote>` from a session in another repository are checked
   against the other repository alone. Fully accounted for means every command
   is a directory step, a resolved publish, or a git subcommand that can
-  neither run a program nor import a commit; every `git` and `gh` word is one
-  of those commands; and no publish ran after a `cd`. A push is resolved when
-  it names a URL that reads as a repo, or names no destination or one of its
-  directory's remotes where every remote URL reads as a repo and every
-  default push remote is one of those remotes. Anything else keeps the session cwd's
-  remotes checked, or counts as an unknown repo: a `--git-dir`, a `-c`, a
-  variable assignment, `--repo`, a path or `"$URL"` destination, a
-  substitution, `sh -c`, or another command on the line (`| tail`, `&& echo`,
-  the word git in a message). It does not cover `--file`,
+  neither run a program, write history nor rewrite the repository's config;
+  no command has an output redirection; every `git` and `gh` word is one of
+  those commands; and no publish ran after a `cd`. A push is resolved when it
+  names a github.com URL, or names no destination or one of its directory's
+  remotes where every remote URL is a github.com repo, every default push
+  remote is one of those remotes and there are no submodules. Anything else
+  keeps the session cwd's remotes checked, or counts as an unknown repo: a
+  `--git-dir`, a `-c`, a variable assignment, `--repo`, a path or `"$URL"`
+  destination, a substitution, `sh -c`, or another command on the line (`|
+  tail`, `&& echo`, the word git in a message or a path such as `~/git/x`).
+  It does not cover `--file`,
   `--body "$(cat f)"`, `gh api`, `gh release create --notes` or `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.

