@@ -113,11 +113,13 @@ error. That is why `skillcheck` exists; keep it failing on those cases.
   It matches the space-separated forms `--body-file <path>` and `-F <path>`,
   and resolves each publish where it runs: a walk follows `cd`, `pushd` and
   `git -C`, and reads gh's `-R`, `--repo`, `--repo=` and selector URLs. A
-  line whose every publish resolved is checked only against the repos those
-  publishes reach, so `git -C <other repo>` works from any session cwd
-  (CS-2); a publish it cannot place (`--git-dir`, a variable, a substitution,
-  `sh -c`) or one that runs after a `cd` keeps the session cwd's remotes
-  checked, or counts as an unknown repo. It does not cover `--file`,
+  line the walk fully accounts for — every command a directory step, a
+  resolved publish, or a git subcommand that cannot publish — is checked only
+  against the repos those publishes reach, so `git -C <other repo>` works
+  from any session cwd (CS-2); a publish it cannot place (`--git-dir`, `-c`
+  on a push, a variable, a substitution, `sh -c`) or one that runs after a
+  `cd` keeps the session cwd's remotes checked, or counts as an unknown
+  repo. It does not cover `--file`,
   `--body "$(cat f)"`, `gh api`, `gh release create --notes` or `git tag -m`.
   `python3 hooks/test_confidential_guard.py` tests it offline. The pi
   extension does not run it.

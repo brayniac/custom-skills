@@ -245,11 +245,14 @@ GIT_VALUE_OPTS = {"-C", "-c", "--namespace", "--super-prefix", "--config-env",
 # Builtin git subcommands that cannot publish. git ignores an alias that
 # shadows a builtin, so one of these words after git's global options always
 # means the builtin; any other word may be an alias for commit or push.
+# `remote` and `config` are absent because they can retarget a remote before
+# a push on the same line runs, and `merge` because `merge -m` writes the
+# line's text into history a later push publishes.
 GIT_NO_PUBLISH = {
     "add", "apply", "bisect", "blame", "branch", "cat-file", "checkout",
-    "cherry-pick", "clean", "config", "describe", "diff", "fetch", "grep",
-    "init", "log", "ls-files", "ls-tree", "merge", "mv", "pull", "rebase",
-    "reflog", "remote", "reset", "restore", "rev-list", "rev-parse", "revert",
+    "cherry-pick", "clean", "describe", "diff", "fetch", "grep",
+    "init", "log", "ls-files", "ls-tree", "mv", "pull", "rebase",
+    "reflog", "reset", "restore", "rev-list", "rev-parse", "revert",
     "rm", "shortlog", "show", "show-ref", "sparse-checkout", "stash", "status",
     "switch", "worktree",
 }
@@ -452,19 +455,23 @@ def git_subcommand(args):
 
 def git_publish(args, d):
     """For a git commit or push, the repos it reaches; None otherwise."""
-    i = 0
+    i, config = 0, False
     while i < len(args) and args[i].startswith("-"):
         a = args[i]
         if a.startswith(("--git-dir", "--work-tree")):
             d = None
         if a == "-C" and i + 1 < len(args):
             d = chdir(d, args[i + 1])
+        if a == "-c" or a.startswith("--config-env"):
+            config = True
         if a in GIT_VALUE_OPTS:
             i += 1
         i += 1
     if i >= len(args) or args[i] not in ("commit", "push"):
         return None
-    if d is None:
+    # `-c remote.<name>.url=<url>` retargets a push away from the directory's
+    # configured remotes; a commit contacts no remote.
+    if d is None or (config and args[i] == "push"):
         raise Unknown(d)
     repos = remotes(d)
     if args[i] == "push":
