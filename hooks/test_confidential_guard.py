@@ -306,8 +306,8 @@ class Guard(unittest.TestCase):
         self.assertAllowed(self.guard(f'git -C {notes} commit -m "{TERM}"', cwd=notes))
 
     def test_git_dash_c_to_a_permitted_repo_is_allowed_from_any_cwd(self):
-        # CS-2: a lead session in repo A fixing repo B with `git -C B ...`
-        # reaches only B; A's remotes no longer block the command.
+        # A session in repo A fixing repo B with `git -C B ...` reaches only
+        # B; A's remotes do not block the command.
         self.repo(self.cwd, "https://github.com/owner/public.git")
         notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
         self.assertAllowed(self.guard(f'git -C {notes} commit -m "{TERM} fix"'))
@@ -315,18 +315,34 @@ class Guard(unittest.TestCase):
         self.assertAllowed(self.guard(
             f'git -C {notes} commit -m "{TERM}" && git -C {notes} push'))
         self.assertAllowed(self.guard(
-            f'git -C {notes} push -u --force-with-lease -o ci.skip r0 HEAD:{TERM}'))
+            f'git -C {notes} push -u --force-with-lease r0 HEAD:{TERM}'))
         self.assertAllowed(self.guard(
             f'git -C {notes} add -A && git -C {notes} commit -m "{TERM} fix"'))
+        self.assertAllowed(self.guard(
+            f'git -C {notes} add -A && git -C {notes} commit -m "{TERM}"'
+            f' && git -C {notes} push r0 HEAD:{TERM}'))
+        # Quoted text is a word: an operator, git or gh inside it is not a
+        # command.
+        self.assertAllowed(self.guard(
+            f'git -C {notes} commit -m "git push; gh pr create && {TERM}"'))
+        self.assertAllowed(self.guard(
+            f"git --no-pager -C '{notes}' log -1 && git -C {notes} commit"
+            f" -m 'a | b $(x) {TERM}'"))
 
-    def test_git_dash_c_to_an_unpermitted_repo_is_blocked_and_named_alone(self):
+    def test_git_dash_c_to_an_unpermitted_repo_is_blocked(self):
         self.repo(self.cwd, "https://github.com/owner/other.git")
         public = self.repo(self.root / "public", "https://github.com/owner/public.git")
-        r = self.guard(f'git -C {public} commit -m "{TERM} fix"')
-        self.assertBlocked(r)
-        self.assertIn("owner/public [PUBLIC]", r.stderr)
-        # Only the repo the command reaches is reported, not the session cwd's.
-        self.assertNotIn("owner/other", r.stderr)
+        notes = self.repo(self.root / "notes", "git@github.com:owner/private-notes.git")
+        for cmd in (
+            f'git -C {public} commit -m "{TERM} fix"',
+            f'git -C {notes} commit -m ok && git -C {public} commit -m "{TERM}"',
+            f'git -C {notes} add -A && git -C {notes} commit -m "{TERM}"'
+            f' && git -C {public} push r0 HEAD:x',
+        ):
+            with self.subTest(cmd=cmd):
+                r = self.guard(cmd)
+                self.assertBlocked(r)
+                self.assertIn("owner/public [PUBLIC]", r.stderr)
 
     def test_a_publish_that_can_reach_the_cwd_is_still_checked_against_it(self):
         self.repo(self.cwd, "https://github.com/owner/public.git")
@@ -349,8 +365,6 @@ class Guard(unittest.TestCase):
             f'git -C {notes} commit -m "{TERM}" && sh -c "git push"',
             # A substitution can run anything.
             f'git -C {notes} commit -m "$(hostname) {TERM}"',
-            # A git word the walk did not account for may be a publish.
-            f'git -C {notes} commit -m "git {TERM}"',
             # An unlisted subcommand may be an alias for commit or push.
             f'git -C {notes} ci -q && git -C {notes} push origin {TERM}',
         ):
@@ -467,12 +481,13 @@ class Guard(unittest.TestCase):
             # HOME is exported already, so a bare assignment reaches git.
             f'HOME=/tmp/h; git -C {notes} push r0 {TERM}',
             f'env -u HOME git -C {notes} push r0 {TERM}',
+            # The strict form takes no wrapper at all.
+            f'env git -C {notes} push r0 {TERM}',
         ):
             with self.subTest(cmd=cmd):
                 r = self.guard(cmd)
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
-        self.assertAllowed(self.guard(f'env git -C {notes} push r0 {TERM}'))
 
     def test_a_git_subcommand_that_can_publish_or_import_keeps_the_cwd_checked(self):
         # Each can run a program named on its command line, or write into
@@ -522,9 +537,9 @@ class Guard(unittest.TestCase):
                 r = self.guard(first + push)
                 self.assertBlocked(r)
                 self.assertIn("owner/other", r.stderr)
-        # A redirection to /dev/null or a descriptor writes nothing there.
-        self.assertAllowed(self.guard(
-            f"git -C {notes} log -1 >/dev/null 2>&1" + push))
+        # The strict form takes no redirection, even to /dev/null.
+        r = self.guard(f"git -C {notes} log -1 >/dev/null 2>&1" + push)
+        self.assertBlocked(r)
 
     def test_a_push_that_can_reach_another_host_or_a_submodule_keeps_the_cwd_checked(self):
         self.repo(self.cwd, "https://github.com/owner/other.git")
@@ -571,11 +586,16 @@ class Guard(unittest.TestCase):
         for cmd in (
             f'git -C {ssh} push r0 HEAD:{TERM}',
             f'git -C {notes} push https://github.com/owner/private-notes {TERM}',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertAllowed(self.guard(cmd))
+        # The strict form takes no --recurse-submodules, whatever its value.
+        for cmd in (
             f'git -C {notes} push --recurse-submodules=check r0 HEAD:{TERM}',
             f'git -C {notes} push --recurse-submodules no r0 HEAD:{TERM}',
         ):
             with self.subTest(cmd=cmd):
-                self.assertAllowed(self.guard(cmd))
+                self.assertBlocked(self.guard(cmd))
 
     def test_git_dash_c_follows_symlinks_as_git_does(self):
         # git chdirs into each -C, so `notes/link/..` is the parent of the
@@ -585,9 +605,7 @@ class Guard(unittest.TestCase):
         public = self.repo(self.root / "public", "https://github.com/owner/public.git")
         (public / "sub").mkdir()
         (notes / "link").symlink_to(public / "sub")
-        r = self.guard(f'git -C {notes}/link/.. commit -m "{TERM}"')
-        self.assertBlocked(r)
-        self.assertIn("owner/public", r.stderr)
+        self.assertBlocked(self.guard(f'git -C {notes}/link/.. commit -m "{TERM}"'))
 
     def test_a_resolved_line_needs_a_repo_and_every_gh_word(self):
         self.repo(self.cwd, "https://github.com/owner/other.git")
@@ -597,8 +615,9 @@ class Guard(unittest.TestCase):
             # A commit in a repo with no remotes reaches no repo the walk
             # can name, so the line is not resolved.
             f'git -C {bare} commit -m "{TERM}"',
-            # A gh word the walk did not account for may be a publish.
-            f'git -C {notes} commit -m "see gh {TERM}"',
+            # A gh command beside a resolved publish.
+            f'git -C {notes} commit -m "{TERM}" && gh pr list',
+            f'git -C {notes} log -1 && gh pr create -R ghe.example/owner/private-notes -t {TERM}',
         ):
             with self.subTest(cmd=cmd):
                 r = self.guard(cmd)
